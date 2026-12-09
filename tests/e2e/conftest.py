@@ -29,7 +29,7 @@ def mock_api(tmp_path):
     state = SimpleNamespace(
         requests=[], artifacts={}, isolates={}, commands={}, keys={}, benchmarks=[], benchmark_history=[],
         computer_id=str(uuid4()), drop_command_response=False, renewals=0, benchmark_status=200,
-        provisioning_renewals_required=0,
+        provisioning_renewals_required=0, lose_isolate_before_command=False,
         stall_response=None, response_started=threading.Event(), release_response=threading.Event(),
     )
     lock = threading.RLock()
@@ -108,8 +108,11 @@ def mock_api(tmp_path):
                                 elif member.isfile():
                                     target.parent.mkdir(parents=True, exist_ok=True)
                                     target.write_bytes(archive.extractfile(member).read())
-                        state.isolates[identifier] = {'root': root, 'id': identifier, 'computer_id': state.computer_id,
-                                                      'status': 'provisioning' if state.provisioning_renewals_required else 'ready', 'renewals': 0}
+                        state.isolates[identifier] = {
+                            'root': root, 'id': identifier, 'computer_id': state.computer_id,
+                            'status': 'provisioning' if state.provisioning_renewals_required else 'ready', 'renewals': 0,
+                            'expires_at': (datetime.now(timezone.utc) + timedelta(seconds=60)).isoformat(),
+                        }
                         state.keys[key] = identifier
                     return self.respond(202, self.isolate(state.keys[key]))
                 if path.startswith('/v1/isolates/'):
@@ -118,6 +121,7 @@ def mock_api(tmp_path):
                         state.renewals += 1
                         row = state.isolates[identifier]
                         row['renewals'] += 1
+                        row['expires_at'] = (datetime.now(timezone.utc) + timedelta(seconds=60)).isoformat()
                         if row['renewals'] >= state.provisioning_renewals_required:
                             row['status'] = 'ready'
                         return self.respond(200, self.isolate(identifier))
@@ -132,6 +136,10 @@ def mock_api(tmp_path):
                     if path.endswith('/commands'):
                         key = self.headers['Idempotency-Key']
                         if key not in state.keys:
+                            if state.lose_isolate_before_command:
+                                state.lose_isolate_before_command = False
+                                state.isolates[identifier].update(status='failed', error='agent_lease_expired')
+                                return self.respond(409, {'detail': 'Isolate is not ready'})
                             payload = json.loads(body)
                             command_id = str(uuid4())
                             stdout, stderr = files.enter_context(TemporaryFile()), files.enter_context(TemporaryFile())  # noqa: SIM115 - ExitStack owns both files.
@@ -186,7 +194,8 @@ def mock_api(tmp_path):
         def isolate(self, identifier):
             row = state.isolates[identifier]
             return {**{key: row[key] for key in ('id', 'computer_id', 'status')},
-                'expires_at': (datetime.now(timezone.utc) + timedelta(seconds=60)).isoformat(),
+                'error': row.get('error'),
+                'expires_at': row['expires_at'],
             }
 
         def result(self, identifier):

@@ -19,7 +19,7 @@
 
 Run [throng](https://github.com/mutating/throng) commands on your Mutating Compute fleet. Personal and organization tokens share the same API; the server selects the available computers.
 
-Requires Python 3.8+ and throng 0.0.11+. The remote platform is fixed to `linux / arm64 / powercell-ubuntu-arm64-v1`.
+Requires Python 3.8+ and throng 0.0.12+. The remote platform is fixed to `linux / arm64 / powercell-ubuntu-arm64-v1`.
 
 ## Contents
 
@@ -49,7 +49,7 @@ Installing the package registers the `mutacomp` throng plugin automatically. `in
 ```python
 from throng import throng
 
-manager = throng['mutacomp'].one('./project')
+manager = throng['mutacomp']('./project')['mutacomp']
 result = manager.run('python3 task.py')
 print(result.stdout)
 
@@ -200,22 +200,26 @@ Permission, network, HTTP, and malformed-data failures raise `MetadataError`, ra
 
 ### Lifecycle and cancellation
 
-- Isolates renew their leases in one background worker throughout provisioning and execution, including while idle or downloading/polling. Renewal deadlines are independent of result polling. A lost or expired lease fails waiting operations. Automatic execution retry on another computer is disabled (`retry_allowed=false`).
+- Isolates renew their leases in one background worker throughout provisioning and execution, including while idle or downloading/polling. Renewal deadlines are independent of result polling. An expired lease raises `IsolateLeaseExpiredError`. Other confirmed losses of an isolate raise `IsolateLostError`. Both are `InfrastructureError` subclasses, so manager calls and pooled tasks can retry a command or a whole chain in a fresh isolate.
+- When the API explicitly rejects a renewal, command, or snapshot because of the isolate's state, the plugin checks that isolate's current state. A command whose submission was rejected can be retried on confirmed loss, including when the cause first appears in the cleanup response. The same check applies to pooled tasks that reuse an isolate.
+- After a confirmed loss, renewal failure, or local cancellation timeout, the plugin makes a final result lookup for the accepted operation. Terminal statuses from command acknowledgements and status lookups prevent replay while the result body is unavailable. If the batch status lookup fails, the plugin checks the original command by ID. A dated, terminal snapshot failure keeps its failure type during isolate loss. An `isolate_failed` result or a server-confirmed cancellation due to isolate loss preserves the diagnostics and ends its chain. An accepted command with an unresolved outcome after host loss raises `IsolateUnavailableError`. The exception preserves completed steps when loss interrupts a chain or when a later result or log cannot be read. This includes completed `packages` and `prepare` steps.
+- After lease expiry, an accepted command with an unavailable result raises `IsolateUnavailableError` with the expiry as its cause. The plugin preserves terminal results and prevents replay of a returned chain prefix when the API records a cancellation or isolate deletion, even if the command completed successfully.
+- A background command with an unresolved outcome blocks automatic replay when it starts during a callback or its execution overlaps one in the same attempt. This includes errors the callback handles before returning. An additional command executed by a linked background error handler also blocks replay because the handler could run again. A queue timeout allows replay if the API confirms the same command timed out before it was dispatched. Work outside those callbacks can still be linked by an exception that reaches the attempt.
 - Cancellation before allocation launches nothing. Cancellation during allocation attempts to release known resources. Cancellation before a command returns an unsuccessful result without submitting it. After submission, cancellation is requested through the API and the plugin waits for an actual terminal result: HTTP 202 alone is not completion. A successful completion can win a cancellation race. Unconfirmed cancellation raises `CancellationTimeoutError`.
 - Cancellation monitoring ends when a terminal result arrives, before log artifacts are downloaded. A stale cancellation response cannot fail the isolate after that command has finished; errors canceling a still-active command remain fatal.
-- `killed_by_token` records whether the token initiated cancellation and the API confirmed a canceled/timed-out outcome. A later token change, including during log retrieval, cannot turn a watchdog timeout into token cancellation.
+- `killed_by_token` records a token that stops submission or triggers a cancellation request followed by a `cancelled` outcome. An earlier cancellation established by the API's timestamps takes precedence. The API uses the same `user` reason for cancellation requests from different clients, so overlapping requests can share the same terminal receipt. Server-confirmed timeouts keep their own cause, including when the token expires during cancellation or log retrieval.
 - Once the API confirms a terminal result for the expected command, decoding or log-download errors fail that call without disabling the isolate or canceling the completed command. In particular, corrupt checksums still raise `ProtocolError`; subsequent commands can proceed. Uncertain execution and mismatched command identities remain fatal.
 - The server enforces the command timeout. A local watchdog also bounds a missing terminal outcome using the API queue deadline plus the command timeout, followed by the cancellation budget. A stopped client cannot forcibly terminate a disconnected executor; server-side lease and timeout enforcement remain necessary.
 
 ### Retries and idempotency
 
-- Retryable connection failures and HTTP 408/425/429/5xx use bounded retries. Isolate creation, command submission, and snapshots retain the same idempotency key across retries. Commands are never silently resubmitted with a new key. An uncertain API error exposes `idempotency_key` where available; the operation may already have happened.
+- Retryable connection failures and HTTP 408/425/429/5xx use bounded retries. Isolate creation, command submission, and snapshots retain the same idempotency key across transport retries. The client sends `retry_allowed=false` to the server when allocating an isolate. An uncertain API error exposes `idempotency_key` where available, and the operation may already have happened.
 - An uncertain command submission or a malformed acceptance response disables further execution, snapshots, and metadata requests on that isolate. A known command ID is canceled on a best-effort basis; create a new isolate rather than continuing an uncertain sequence.
 - Artifact uploads are not retried after an uncertain response because the current API does not support upload idempotency. Unknown remote IDs cannot be cleaned up by the client; server retention/expiry applies. Known failed allocations are cleaned up on a best-effort basis, preserving the original error.
 
 ### Isolate lifecycle and data transfer
 
-- `kill()` is locally idempotent, stops the renewal worker, attempts remote destruction, and closes the HTTP client. A destruction error is reported; the client does not keep renewing an isolate it failed to destroy. Server lease expiry provides eventual cleanup. Destructors suppress cleanup errors; explicit context management exposes them.
+- `kill()` is locally idempotent, stops the renewal worker, attempts remote destruction, and closes the HTTP client. After confirmed isolate loss, a `404` or temporary API unavailability during `DELETE` completes local cleanup and preserves the original outcome. Other destruction errors are reported, and server lease expiry provides eventual cleanup. Destructors suppress cleanup errors.
 - Commands on a single isolate are serialized. A manager can allocate several independent isolates concurrently. Closing waits for in-flight operations before closing the HTTP client.
 - Initial state rejects missing/unreadable directories, dangling or escaping symlinks, and special files such as FIFOs. Links inside the source tree are rewritten to relative targets. Excluded files/directories are not uploaded; exclusions do not read `.gitignore` automatically. Size limits include tar headers and padding.
 - Artifact downloads must match `X-Content-SHA256`. Oversized, malformed, mismatched, or contradictory API replies raise `ProtocolError`. Redirects are not followed, and HTTP proxy environment variables are not inherited by the transport.

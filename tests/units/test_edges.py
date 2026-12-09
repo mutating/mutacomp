@@ -18,10 +18,10 @@ from uuid import uuid4
 import httpx
 import pytest
 from cantok import SimpleToken
-from throng.errors import InterruptedInstallationError
+from throng.errors import InfrastructureError, InterruptedInstallationError
 
 from mutacomp import MutacompManager, Settings
-from mutacomp.api import API, Reply
+from mutacomp.api import API, Reply, ServerClock
 from mutacomp.errors import (
     APIError,
     IsolateUnavailableError,
@@ -192,11 +192,16 @@ def test_invalid_lease_is_not_silently_used(kind, configured, api_stub):
     """Reject invalid lease data without racing renewal failure against scope entry."""
     configured.settings.renew_interval = 0.01
     if kind == 'expired':
-        api_stub.routes['POST', '/v1/isolates'] = lambda _request: httpx.Response(202, json={
+        headers = {'Date': format_datetime(datetime.now(timezone.utc), usegmt=True)}
+        expired = {
             'id': api_stub.isolate_id, 'computer_id': api_stub.computer_id, 'status': 'ready', 'expires_at': '2000-01-01T00:00:00Z',
-        })
-        with pytest.raises(IsolateUnavailableError):
+        }
+        api_stub.routes['POST', '/v1/isolates'] = lambda _request: httpx.Response(202, headers=headers, json=expired)
+        api_stub.routes['GET', f'/v1/isolates/{api_stub.isolate_id}'] = lambda _request: httpx.Response(200, headers=headers, json=expired)
+        api_stub.routes['POST', f'/v1/isolates/{api_stub.isolate_id}/renew'] = lambda _request: httpx.Response(409, json={'detail': 'Isolate is no longer renewable'})
+        with pytest.raises(InfrastructureError) as caught:
             configured.get(b'state')
+        assert isinstance(caught.value, IsolateUnavailableError)
     else:
         with configured.scope as isolate:
             api_stub.routes['POST', '/v1/isolates/' + api_stub.isolate_id + '/renew'] = lambda _request: httpx.Response(200, json={'id': str(uuid4()), 'expires_at': '2099-01-01T00:00:00Z'})
@@ -207,15 +212,46 @@ def test_invalid_lease_is_not_silently_used(kind, configured, api_stub):
 
 @pytest.mark.parametrize('header', ['garbage', 'Wed, 21 Oct 2026 12:00:00', 'Fri, 31 Dec 9999 23:59:59 GMT'])
 def test_invalid_http_date_is_a_protocol_error(header):
+    now = time.monotonic()
     with pytest.raises(ProtocolError):
-        Reply(b'', {'date': header}, time.monotonic()).deadline(datetime.now(timezone.utc))
+        Reply(b'', {'date': header}, now, now, now, now).deadline(datetime.now(timezone.utc))
 
 
 def test_http_date_rounding_cannot_overestimate_remote_lease():
     """Prevent clock skew from expiring live leases or extending them past server expiry."""
     current = datetime(2026, 10, 21, 12, 0, tzinfo=timezone.utc)
-    deadline = Reply(b'', {'date': format_datetime(current)}, 100).deadline(current + timedelta(seconds=60))
+    deadline = Reply(b'', {'date': format_datetime(current)}, 100, 100, 100, 100).deadline(current + timedelta(seconds=60))
     assert deadline == 159
+
+
+@pytest.mark.parametrize(('date_change', 'received_at', 'event_upper'), [
+    (0, 100.55, 111.67), (1, 101.65, 111.67), (2, 101.85, 111.52),
+    (-1, 101.65, 114.32), (10, 101.65, 103.32),
+])
+def test_renewal_retains_the_tightest_compatible_bound_for_remote_events(date_change, received_at, event_upper):
+    first_date = datetime(2026, 12, 8, 12, 0, 20, tzinfo=timezone.utc)
+    first = ServerClock(first_date, 100, 100)
+    latest = ServerClock(first_date + timedelta(seconds=date_change), received_at, received_at)
+    clock = latest.with_earlier_observation(first)
+    event = first_date + timedelta(seconds=11.67)
+    assert clock.event_upper_bound(event) == pytest.approx(event_upper)
+    assert clock.deadline_bounds(event) == latest.deadline_bounds(event)
+    if date_change == 1:
+        reply = Reply(b'', {'date': format_datetime(first_date + timedelta(seconds=11))}, 111.80, 111.82, 111.82, 111.80)
+        assert reply.event_observed_by(event.isoformat(), clock) == pytest.approx(111.67)
+
+
+@pytest.mark.parametrize('another_renewal', [False, True])
+def test_a_fresh_date_after_a_stale_renewal_keeps_the_earlier_event_bound(another_renewal):
+    first_date = datetime(2026, 12, 8, 12, 0, 20, tzinfo=timezone.utc)
+    first = ServerClock(first_date, 100, 100)
+    stalled = ServerClock(first_date + timedelta(seconds=8), 110.99, 110.99).with_earlier_observation(first)
+    clock = stalled
+    if another_renewal:
+        clock = ServerClock(first_date + timedelta(seconds=11), 111.65, 111.65).with_earlier_observation(stalled)
+    event = first_date + timedelta(seconds=31.67)
+    reply = Reply(b'', {'date': format_datetime(first_date + timedelta(seconds=31))}, 131.80, 131.82, 131.82, 131.80)
+    assert reply.event_observed_by(event.isoformat(), clock) == pytest.approx(131.67)
 
 
 @pytest.mark.parametrize('command', ['', ' ', 'x\0y', pytest.param('x' * 65537, id='too-long'), None])
@@ -307,19 +343,24 @@ def test_benchmark_boundary_errors_are_metadata_errors(mutation, configured, api
         assert isolate.run('work').success
 
 
-def test_expired_lease_unblocks_callers(configured):
+def test_expired_lease_unblocks_callers(configured, api_stub):
     with configured.scope as isolate:
+        api_stub.routes['GET', f'/v1/isolates/{api_stub.isolate_id}'] = lambda _request: httpx.Response(200, json={
+            'id': api_stub.isolate_id, 'status': 'destroying',
+        })
         isolate._lease.deadline = time.monotonic() - 1
         assert isolate._lease.stop.wait(2)
-        with pytest.raises(IsolateUnavailableError):
+        with pytest.raises(InfrastructureError) as caught:
             isolate.read()
+        assert isinstance(caught.value, IsolateUnavailableError)
 
 
 @pytest.mark.parametrize('cleanup', ['explicit', 'garbage_collection', 'kill'])
 def test_remote_cleanup_failure_closes_local_resources(cleanup, configured, api_stub):
     """Prevent leaks or swallowed explicit DELETE errors while destructors suppress cleanup failures."""
     isolate = configured.get(b'state')
-    client, thread = isolate._api._client, isolate._lease.thread
+    lease = isolate._lease
+    client, thread = isolate._api._client, lease.thread
     reference = weakref.ref(isolate)
     route = ('DELETE', '/v1/isolates/' + api_stub.isolate_id)
     api_stub.routes[route] = lambda _request: httpx.Response(409)
@@ -331,12 +372,18 @@ def test_remote_cleanup_failure_closes_local_resources(cleanup, configured, api_
                 isolate.kill()
             assert caught.value.status_code == 409
             isolate.kill()
+            with pytest.raises(APIError) as cached:
+                lease.delete()
+            assert cached.value is not caught.value
+            assert cached.value.status_code == 409
         else:
             del isolate
             gc.collect()
             assert reference() is None
         assert client.is_closed
         assert not thread.is_alive()
+        assert lease._delete_error is not None
+        assert lease._delete_error.__traceback__ is None
         assert sum(r.method == 'DELETE' for r in api_stub.requests) == 1
     finally:
         survivor = reference()

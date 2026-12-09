@@ -29,6 +29,7 @@ def python_command(source):
     return shlex.quote(sys.executable) + ' -c ' + shlex.quote(source)
 
 
+@pytest.mark.filterwarnings('error:Consider setting unique=True for slot:SyntaxWarning')
 @pytest.mark.parametrize(('credential', 'newline'), [('valid-token', '\n'), ('valid-company', '\r\n')])
 def test_installed_plugin_executes_chains_and_round_trips_state(mock_api, monkeypatch, tmp_path, credential, newline):
     """Protect single-plugin selection, state round trips and Linux output on Windows mock hosts."""
@@ -47,7 +48,7 @@ def test_installed_plugin_executes_chains_and_round_trips_state(mock_api, monkey
     source.mkdir()
     (source / 'input.txt').write_text('original')
     (source / 'secret').write_text('excluded')
-    manager = throng['mutacomp'].one(source, exclude=['secret'])
+    manager = throng['mutacomp'](source, exclude=['secret'])['mutacomp']
     assert isinstance(manager, MutacompManager)
     with manager.scope as isolate:
         output = isolate.run(python_command("import sys; from pathlib import Path; print(Path('input.txt').read_text()); print('diagnostic', file=sys.stderr)"))
@@ -99,6 +100,23 @@ def test_uncertain_command_response_executes_exactly_once(mock_api, monkeypatch,
         output = isolate.run(python_command("from pathlib import Path; print(Path('count').read_text())"))
         assert output.stdout == 'x\n'
     assert len(mock_api.commands) == 2
+
+
+def test_rejected_command_runs_once_in_a_replacement_isolate_over_http(mock_api, monkeypatch, tmp_path):
+    monkeypatch.setenv('MUTACOMP_TOKEN', 'valid-token')
+    mock_api.lose_isolate_before_command = True
+    source = tmp_path / 'source'
+    source.mkdir()
+    manager = MutacompManager(source, settings=Settings(api_url=mock_api.url, poll_interval=0.01))
+
+    output = manager.run(python_command("print('started')"), infrastructure_retries=1)
+
+    assert output.stdout == 'started\n'
+    first, second = [path.split('/')[-2] for method, path, _, _ in mock_api.requests if method == 'POST' and path.endswith('/commands')]
+    assert first != second
+    assert any(method == 'GET' and path == f'/v1/isolates/{first}' for method, path, _, _ in mock_api.requests)
+    assert [command['isolate_id'] for command in mock_api.commands.values()] == [second]
+    assert all(isolate['status'] == 'destroyed' for isolate in mock_api.isolates.values())
 
 
 @pytest.mark.parametrize('timestamp', [
