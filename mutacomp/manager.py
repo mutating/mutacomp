@@ -309,7 +309,7 @@ class MutacompManager(AbstractManager):
             })
             payload = reply.mapping()
             isolate_id = identifier(payload.get('id'))
-            deadline = time.monotonic() + settings.operation_timeout
+            deadline = time.perf_counter() + settings.operation_timeout
             checked_expirations: Set[Optional[datetime]] = set()
             while True:
                 if not token:
@@ -334,7 +334,7 @@ class MutacompManager(AbstractManager):
                     try:
                         worker = _Lease(api, isolate_id, reply, payload)
                     except IsolateLeaseExpiredError as error:
-                        if observation.expires_at in checked_expirations or (checked_expirations and time.monotonic() >= deadline):
+                        if observation.expires_at in checked_expirations or (checked_expirations and time.perf_counter() >= deadline):
                             raise _LeaseStateUnconfirmedError('The refreshed allocation no longer has a usable lease.') from error
                         reply = _refresh_initial_lease(api, isolate_id, error, attempt, require_confirmation=bool(checked_expirations))
                         checked_expirations.add(observation.expires_at)
@@ -353,7 +353,7 @@ class MutacompManager(AbstractManager):
                         raise OperationCancelledError('Isolate allocation was canceled.')
                     attempt.lease = lease
                     return MutacompIsolate(api, isolate_id, computer_id, lease)
-                remaining = deadline - time.monotonic()
+                remaining = deadline - time.perf_counter()
                 if remaining <= 0:
                     raise OperationTimeoutError('Timed out waiting for a remote isolate.')
                 time.sleep(min(float(settings.poll_interval), remaining))

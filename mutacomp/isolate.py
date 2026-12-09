@@ -411,7 +411,7 @@ class _Lease:
                 previous = self.server_clock
                 self.server_clock = received_clock if previous is None else received_clock.with_earlier_observation(previous)
             clock = received_clock or self.server_clock
-            now = time.monotonic()
+            now = time.perf_counter()
             interval = float(self.api.settings.renew_interval)
             if clock is None:
                 # Local wall time can guide renewal scheduling without proving lease expiry.
@@ -461,7 +461,7 @@ class _Lease:
                 if pending is not None:
                     if pending.cancel_error is not None:
                         raise _failure_snapshot(pending.cancel_error)
-                    if pending.cancel_deadline is not None and time.monotonic() >= pending.cancel_deadline:
+                    if pending.cancel_deadline is not None and time.perf_counter() >= pending.cancel_deadline:
                         timeout = CancellationTimeoutError('Command cancellation was not confirmed by the API.')
                         timeout._from_operation = True
                         raise timeout
@@ -635,7 +635,7 @@ class _Lease:
             return False
 
     def cancel(self, pending: _Pending, source: _CancellationSource) -> None:
-        started_at = time.monotonic()
+        started_at = time.perf_counter()
 
         def possible_send(sent_at: Optional[float]) -> None:
             with self.lock:
@@ -695,7 +695,7 @@ class _Lease:
                 self.pending = None
             deadline = pending.cancel_deadline
         if wait and deadline is not None:
-            pending.cancel_done.wait(max(0.0, deadline - time.monotonic()))
+            pending.cancel_done.wait(max(0.0, deadline - time.perf_counter()))
         return pending.cancel_done.is_set()
 
     @property
@@ -1001,7 +1001,7 @@ class _Lease:
         with self.lock:
             earlier_send = self._delete_started_at
             if earlier_send is None:
-                self._delete_started_at = time.monotonic()
+                self._delete_started_at = time.perf_counter()
         try:
             loss = self.loss
             reply, observation = self.api.delete_isolate(self.isolate_id, inspect=loss is None or isinstance(loss, IsolateLeaseExpiredError))
@@ -1076,7 +1076,7 @@ class _Lease:
         with self._schedule_changed:
             if self.stop.is_set():
                 return True
-            now = time.monotonic()
+            now = time.perf_counter()
             deadlines = [self.renew_at, now + float(self.api.settings.poll_interval)]
             if self.deadline is not None:
                 deadlines.append(self.deadline)
@@ -1097,7 +1097,7 @@ class _Lease:
             rejection = error._isolate_state_conflict if isinstance(error, APIError) else None
             if not isinstance(error, IsolateLostError) and (rejection is None or rejection.earlier_attempt_uncertain):
                 with self.lock:
-                    self._unconfirmed_renewal_at = time.monotonic()
+                    self._unconfirmed_renewal_at = time.perf_counter()
             raise
         finally:
             self._renewal_done.set()
@@ -1134,7 +1134,7 @@ class _Lease:
     def _run(self) -> None:
         try:
             while not self._wait():
-                now = time.monotonic()
+                now = time.perf_counter()
                 with self.lock:
                     if self.stop.is_set():
                         return
@@ -1153,12 +1153,12 @@ class _Lease:
                 if checked_token is None:
                     continue
                 pending, cancelled_by_token = checked_token
-                if not cancelled_by_token and time.monotonic() < pending.deadline:
+                if not cancelled_by_token and time.perf_counter() < pending.deadline:
                     continue
                 with self.lock:
                     if self.stop.is_set() or self.pending is not pending:
                         continue
-                    pending.cancel_deadline = time.monotonic() + self.api.settings.cancellation_timeout
+                    pending.cancel_deadline = time.perf_counter() + self.api.settings.cancellation_timeout
                     pending.cancel_done.clear()
                 try:
                     self.cancel(pending, 'token' if cancelled_by_token else 'deadline')
@@ -1482,7 +1482,7 @@ def _find_scope_failure(error: Optional[BaseException], traceback: Optional[Trac
                 scope.watch(report.uncertainty)
         if report is not None and visible and selected is None:
             selected = current, report
-        if sys.version_info >= (3, 11) and isinstance(current, BaseExceptionGroup):
+        if sys.version_info >= (3, 11) and isinstance(current, BaseExceptionGroup):  # pragma: no cover (<py311)
             group_fields = cast(Mapping[str, object], vars(BaseExceptionGroup))
             group_exceptions = cast(MemberDescriptorType, group_fields['exceptions'])
             members = cast(Tuple[BaseException, ...], group_exceptions.__get__(current))
@@ -1586,42 +1586,34 @@ class MutacompIsolate(AbstractIsolate):
         worker = _CommandUncertainty(callback_unconfirmed=None) if scope is not None and threading.current_thread() is not scope.thread else None
         during_callback = scope.callback_active() if scope is not None and worker is not None else False
         handoff = False
+        report: Optional[_FramedFailure] = None
         try:
             if depth == 0:
                 self._operations.acquire()
             previous_cleanup = self._lease.cleanup
             if depth == 0 and not self._begin_work(allow_closed=allow_closed):
                 yield False
-                return None
-            if scope is not None and worker is not None:
-                scope.start_worker(worker, during_callback)
-            work.worker = worker
-            work.depth = depth + 1
-            try:
-                error = yield True
-                if isinstance(error, _DeferredCommandError):
-                    cleanup = self._lease.cleanup
-                    error.results = cleanup.results
-                    error.uncertainty = cleanup.copy_uncertainty()
-                    error.origin = cleanup.work_origin
-                    error.scope_ref = ref(scope) if scope is not None else None
-                    if defer_constructor and scope is not None and worker is not None:
-                        scope.defer_worker(error, worker)
-                        handoff = True
-                elif error is not None and work.depth:
-                    return self._record_work_failure(error, read_only=read_only)
-                return None
-            finally:
-                if work.depth:
-                    cleanup = self._lease.cleanup
-                    callback = _CallbackCommands.current()
-                    if callback is not None:
-                        callback.uncertainty.include(cleanup.copy_uncertainty())
-                    if worker is not None:
-                        worker.include(cleanup.copy_uncertainty())
-                    elif scope is not None:
-                        scope.watch(cleanup.copy_uncertainty())
-                    self._restore_work_cleanup(previous_cleanup, read_only=read_only, outermost=depth == 0)
+            else:
+                if scope is not None and worker is not None:
+                    scope.start_worker(worker, during_callback)
+                work.worker = worker
+                work.depth = depth + 1
+                try:
+                    error = yield True
+                    if isinstance(error, _DeferredCommandError):
+                        cleanup = self._lease.cleanup
+                        error.results = cleanup.results
+                        error.uncertainty = cleanup.copy_uncertainty()
+                        error.origin = cleanup.work_origin
+                        error.scope_ref = ref(scope) if scope is not None else None
+                        if defer_constructor and scope is not None and worker is not None:
+                            scope.defer_worker(error, worker)
+                            handoff = True
+                    elif error is not None and work.depth:
+                        report = self._record_work_failure(error, read_only=read_only)
+                finally:
+                    if work.depth:
+                        self._finish_work_cleanup(previous_cleanup, read_only=read_only, outermost=depth == 0, scope=scope, worker=worker)
         finally:
             work.depth = depth
             work.worker = previous_worker
@@ -1630,9 +1622,20 @@ class MutacompIsolate(AbstractIsolate):
             if depth == 0:
                 with suppress(RuntimeError):  # An interrupted lock transfer may have left it unowned.
                     self._operations.release()
+        return report
 
-    def _restore_work_cleanup(self, previous: _IsolateCleanup, *, read_only: bool, outermost: bool) -> None:
+    def _finish_work_cleanup(
+        self, previous: _IsolateCleanup, *, read_only: bool, outermost: bool,
+        scope: Optional[_ScopeReports], worker: Optional[_CommandUncertainty],
+    ) -> None:
         cleanup = self._lease.cleanup
+        callback = _CallbackCommands.current()
+        if callback is not None:
+            callback.uncertainty.include(cleanup.copy_uncertainty())
+        if worker is not None:
+            worker.include(cleanup.copy_uncertainty())
+        elif scope is not None:
+            scope.watch(cleanup.copy_uncertainty())
         work = self._callback_work
         if read_only:
             if cleanup.request_error is None and not cleanup.expiry_checked and cleanup.interruption is None:
@@ -1972,18 +1975,17 @@ class MutacompIsolate(AbstractIsolate):
             status = verified.get(step.id) or self._lease.command_status(
                 step.id, report_denial=True, for_retry_prefix=True,
             )
-            if status is None or status.status != step.status:
-                if step._cancellation_reported is None:
+            if status is not None and status.status == step.status:
+                if (
+                    status.cancellation_reported or expiry._confirms_expired_by(status.timeout_cancel_requested_at)
+                    or self._lease.command_loss(status) is not None
+                    or (step._cancellation_reported is None and status.cancellation_uncertain)
+                ):
                     return True
-                continue
-            if (
-                status.cancellation_reported or expiry._confirms_expired_by(status.timeout_cancel_requested_at)
-                or self._lease.command_loss(status) is not None
-                or (step._cancellation_reported is None and status.cancellation_uncertain)
-            ):
+                if status.cancellation_reported is not None:
+                    verified[step.id] = status
+            elif step._cancellation_reported is None:
                 return True
-            if status.cancellation_reported is not None:
-                verified[step.id] = status
         return False
 
     def _run(self, command: str, token: AbstractToken = DefaultToken()) -> MutacompResult:  # noqa: B008
@@ -2379,7 +2381,7 @@ class MutacompIsolate(AbstractIsolate):
                 operation = reply.mapping()
                 accepted_on_isolate = _check_operation_target(operation, self._id, kind='snapshot')
                 operation_id = identifier(operation.get('id'))
-                deadline = time.monotonic() + self._api.settings.operation_timeout
+                deadline = time.perf_counter() + self._api.settings.operation_timeout
                 payload = operation if operation.get('status') in ('completed', 'failed', 'obsolete') else None
                 failure: Optional[MutacompError] = None
                 final_failure: Optional[MutacompError] = None
@@ -2409,11 +2411,12 @@ class MutacompIsolate(AbstractIsolate):
                         final_failure = self._reconcile_snapshot(failure)
                         payload = None
                         continue
-                    remaining = deadline - time.monotonic()
+                    remaining = deadline - time.perf_counter()
+                    if remaining > 0:
+                        self._lease.stop.wait(min(float(self._api.settings.poll_interval), remaining))
                     # A pending response that started before lease failure still needs a final lookup.
-                    if remaining <= 0 and not self._lease.stop.is_set():
+                    if time.perf_counter() >= deadline and not self._lease.stop.is_set():
                         raise OperationTimeoutError('Timed out waiting for the snapshot.')
-                    self._lease.stop.wait(min(float(self._api.settings.poll_interval), remaining))
                     payload = None
             except IsolateLostError as error:
                 self._lease.fail(error)

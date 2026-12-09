@@ -335,7 +335,7 @@ def test_provisioning_timeout_is_bounded_and_cleaned_up(poll_interval, configure
     def sleep(delay):
         assert delay <= configured.settings.operation_timeout
         clock[0] += delay
-    monkeypatch.setattr(manager_module, 'time', SimpleNamespace(monotonic=lambda: clock[0], sleep=sleep))
+    monkeypatch.setattr(manager_module, 'time', SimpleNamespace(perf_counter=lambda: clock[0], sleep=sleep))
     for method, path in [('POST', '/v1/isolates'), ('GET', f'/v1/isolates/{api_stub.isolate_id}')]:
         api_stub.routes[method, path] = lambda _request: httpx.Response(202, json={'id': api_stub.isolate_id, 'status': 'provisioning', 'expires_at': '2099-01-01T00:00:00Z'})
     try:
@@ -380,7 +380,7 @@ def test_lease_renewal_is_independent_of_command_execution(phase, configured, ap
             assert isolate.run('work').success
         with heartbeat:
             assert heartbeat.wait_for(lambda: renewals >= 2, timeout=2)
-        assert isolate._lease.deadline > time.monotonic() + 86400
+        assert isolate._lease.deadline > time.perf_counter() + 86400
         assert not any(r.url.path == '/v1/commands/cancel' for r in api_stub.requests)
     before = len(api_stub.requests)
     time.sleep(0.05)
@@ -883,8 +883,8 @@ def test_terminal_command_is_not_monitored_while_logs_download(trigger, configur
                 if trigger == 'token':
                     token.cancel()
                 elif trigger == 'watchdog':
-                    tracked[0].deadline = time.monotonic() - 1
-                    tracked[0].cancel_deadline = time.monotonic() - 1
+                    tracked[0].deadline = time.perf_counter() - 1
+                    tracked[0].cancel_deadline = time.perf_counter() - 1
                 elif trigger == 'detached_candidate':
                     finish_candidate.set()
                 else:

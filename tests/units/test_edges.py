@@ -212,7 +212,7 @@ def test_invalid_lease_is_not_silently_used(kind, configured, api_stub):
 
 @pytest.mark.parametrize('header', ['garbage', 'Wed, 21 Oct 2026 12:00:00', 'Fri, 31 Dec 9999 23:59:59 GMT'])
 def test_invalid_http_date_is_a_protocol_error(header):
-    now = time.monotonic()
+    now = time.perf_counter()
     with pytest.raises(ProtocolError):
         Reply(b'', {'date': header}, now, now, now, now).deadline(datetime.now(timezone.utc))
 
@@ -348,7 +348,7 @@ def test_expired_lease_unblocks_callers(configured, api_stub):
         api_stub.routes['GET', f'/v1/isolates/{api_stub.isolate_id}'] = lambda _request: httpx.Response(200, json={
             'id': api_stub.isolate_id, 'status': 'destroying',
         })
-        isolate._lease.deadline = time.monotonic() - 1
+        isolate._lease.deadline = time.perf_counter() - 1
         assert isolate._lease.stop.wait(2)
         with pytest.raises(InfrastructureError) as caught:
             isolate.read()

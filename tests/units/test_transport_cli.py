@@ -139,8 +139,8 @@ def test_invalid_auth_wire_response_is_never_accepted(body, configured, api_stub
 @pytest.mark.parametrize('dribble', [False, True])
 def test_stream_response_has_a_total_read_budget(dribble, configured, api_stub, monkeypatch, byte_stream):
     """Prevent a continuous stream of timely chunks from resetting the total HTTP response budget."""
-    clock = [time.monotonic()]
-    monkeypatch.setattr(api_module, 'time', SimpleNamespace(monotonic=lambda: clock[0], sleep=lambda _delay: None))
+    clock = [time.perf_counter()]
+    monkeypatch.setattr(api_module, 'time', SimpleNamespace(perf_counter=lambda: clock[0], sleep=lambda _delay: None))
     body = b'{"valid":true,"scopes":["read","execute"]}'
     chunks = [body[:12], body[12:24], body[24:]] if dribble else [body]
     def delayed():

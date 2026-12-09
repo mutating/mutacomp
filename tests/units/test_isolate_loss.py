@@ -16,7 +16,7 @@ from copy import copy
 from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
 from pathlib import Path
-from time import monotonic, sleep
+from time import perf_counter, sleep
 from traceback import clear_frames
 from types import SimpleNamespace
 from uuid import uuid4
@@ -679,7 +679,7 @@ def test_late_initial_renewal_checks_the_current_lease(outcome, retries, expecte
     allocations, inspected = [], []
     token = SimpleToken()
     delay = 0
-    clock = SimpleNamespace(monotonic=lambda: monotonic() + delay, sleep=sleep)
+    clock = SimpleNamespace(perf_counter=lambda: perf_counter() + delay, sleep=sleep)
     for module in (api_module, isolate_module, manager_module):
         monkeypatch.setattr(module, 'time', clock)
 
@@ -745,7 +745,7 @@ def test_initial_verification_cannot_reassert_expiry_of_a_superseded_lease(follo
     current_date = {'Date': 'Tue, 08 Dec 2026 12:00:29 GMT'}
     inspections = []
     delay = 0.
-    clock = SimpleNamespace(monotonic=lambda: monotonic() + delay, sleep=sleep)
+    clock = SimpleNamespace(perf_counter=lambda: perf_counter() + delay, sleep=sleep)
     for module in (api_module, isolate_module, manager_module):
         monkeypatch.setattr(module, 'time', clock)
 
@@ -820,7 +820,7 @@ def test_allocation_uses_retirement_evidence_when_its_lease_looks_expired(phase,
     initial = expired if phase == 'allocation' else SUBSECOND_EXPIRY
     late = {'Date': 'Tue, 08 Dec 2026 12:00:31 GMT'}
     delay = 0
-    clock = SimpleNamespace(monotonic=lambda: monotonic() + delay, sleep=sleep)
+    clock = SimpleNamespace(perf_counter=lambda: perf_counter() + delay, sleep=sleep)
     for module in (api_module, isolate_module, manager_module):
         monkeypatch.setattr(module, 'time', clock)
 
@@ -906,7 +906,7 @@ def test_provisioning_keeps_evidence_seen_in_its_outstanding_read(entrypoint, or
         return httpx.Response(202, headers={'Date': SERVER_DATE}, json=isolate_payload(api_stub, 'provisioning', expires_at=expiry))
 
     def await_old_deadline(lease):
-        sleep(max(0, lease.deadline - monotonic()) + 0.02)
+        sleep(max(0, lease.deadline - perf_counter()) + 0.02)
         release_worker.set()
         assert lease.stop.wait(2)
 
@@ -965,7 +965,7 @@ def test_provisioning_read_overlapping_renewal_preserves_a_later_lease(lease_rea
     allocations, reads = [], []
     run_worker, finish_setup = _Lease._run, isolate_module.MutacompIsolate._finish_setup
     delay = 0.
-    clock = SimpleNamespace(monotonic=lambda: monotonic() + delay, sleep=sleep)
+    clock = SimpleNamespace(perf_counter=lambda: perf_counter() + delay, sleep=sleep)
     for module in (api_module, isolate_module, manager_module):
         monkeypatch.setattr(module, 'time', clock)
 
@@ -994,7 +994,7 @@ def test_provisioning_read_overlapping_renewal_preserves_a_later_lease(lease_rea
     def await_renewal_deadline(isolate):
         nonlocal delay
         if isolate._id == first:
-            delay += isolate._lease.deadline - clock.monotonic() + 0.025
+            delay += isolate._lease.deadline - clock.perf_counter() + 0.025
             release_worker.set()
             assert isolate._lease.stop.wait(2)
         finish_setup(isolate)
@@ -1443,9 +1443,9 @@ def test_the_worker_schedules_from_the_current_usable_lease(receipt, configured,
     server_base = datetime.now(timezone.utc).replace(microsecond=0)
     if receipt == 'first-clock':
         server_base -= timedelta(seconds=20)
-    clocks_start = monotonic()
+    clocks_start = perf_counter()
     offset = 0.0
-    clock = SimpleNamespace(monotonic=lambda: monotonic() + offset, sleep=sleep)
+    clock = SimpleNamespace(perf_counter=lambda: perf_counter() + offset, sleep=sleep)
     for module in (api_module, isolate_module, manager_module):
         monkeypatch.setattr(module, 'time', clock)
 
@@ -1460,7 +1460,7 @@ def test_the_worker_schedules_from_the_current_usable_lease(receipt, configured,
     known_expiry = server_base + timedelta(seconds=10) if ready_on_first_read else server_base - timedelta(milliseconds=200)
 
     def server_now():
-        return server_base + timedelta(seconds=clock.monotonic() - clocks_start)
+        return server_base + timedelta(seconds=clock.perf_counter() - clocks_start)
 
     def headers():
         return {'Date': format_datetime(server_now(), usegmt=True)}
@@ -1522,7 +1522,7 @@ def test_overlapping_renewal_receipts_keep_the_later_lease_version(delayed_versi
     current = '2026-12-08T12:00:30.500Z'
     delayed = {'first-clock': current, 'newer': '2026-12-08T12:00:31.500Z'}.get(delayed_version, '2026-12-08T12:00:29.500Z')
     with configured.scope(state=b'state') as isolate:
-        now = monotonic()
+        now = perf_counter()
         headers = {'date': SERVER_DATE}
         current_reply = Reply(b'', {} if delayed_version.startswith('first-clock') else headers, now + .10, now + .20, now + .20, now + .10)
         delayed_reply = Reply(b'', headers, now, now + .30, now + .30, now)
@@ -1546,9 +1546,9 @@ def test_overlapping_renewal_receipts_keep_the_later_lease_version(delayed_versi
 ])
 def test_first_dated_observation_wakes_lease_worker(configured, api_stub, monkeypatch, initial_clock, poll_interval, lease_end):  # noqa: PLR0913
     scale = 5 if poll_interval == 8.5 else 20
-    origin = monotonic()
+    origin = perf_counter()
     base = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(seconds=30)
-    clock = SimpleNamespace(monotonic=lambda: origin + (monotonic() - origin) * scale, sleep=lambda delay: sleep(delay / scale))
+    clock = SimpleNamespace(perf_counter=lambda: origin + (perf_counter() - origin) * scale, sleep=lambda delay: sleep(delay / scale))
     for module in (api_module, isolate_module, manager_module):
         monkeypatch.setattr(module, 'time', clock)
 
@@ -1576,7 +1576,7 @@ def test_first_dated_observation_wakes_lease_worker(configured, api_stub, monkey
         start(lease)
 
     def server_now():
-        return base + timedelta(seconds=clock.monotonic() - origin)
+        return base + timedelta(seconds=clock.perf_counter() - origin)
 
     def headers():
         return {'Date': format_datetime(server_now(), usegmt=True)}
@@ -1620,7 +1620,7 @@ def test_first_dated_observation_wakes_lease_worker(configured, api_stub, monkey
     with configured.scope(state=b'state') as isolate:
         if not initial_clock:
             assert waits[1] > poll_interval - 1
-        clock.sleep(max(0, origin + lease_end + .5 - clock.monotonic()))
+        clock.sleep(max(0, origin + lease_end + .5 - clock.perf_counter()))
         assert isolate.run('work').success
         assert renewal_times
         assert renewal_times[0] < base + timedelta(seconds=lease_end)
@@ -1629,10 +1629,10 @@ def test_first_dated_observation_wakes_lease_worker(configured, api_stub, monkey
 @pytest.mark.parametrize('get_has_date', [True, False])
 def test_active_read_can_use_already_known_server_clock_to_keep_newer_lease(configured, api_stub, monkeypatch, get_has_date):  # noqa: PLR0915
     scale = 5
-    started = monotonic()
+    started = perf_counter()
     server_start = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(seconds=30)
     virtual = SimpleNamespace(
-        monotonic=lambda: started + (monotonic() - started) * scale,
+        perf_counter=lambda: started + (perf_counter() - started) * scale,
         sleep=lambda duration: sleep(duration / scale),
     )
     for module in (api_module, isolate_module, manager_module):
@@ -1656,7 +1656,7 @@ def test_active_read_can_use_already_known_server_clock_to_keep_newer_lease(conf
         start(lease)
 
     def elapsed():
-        return virtual.monotonic() - started
+        return virtual.perf_counter() - started
 
     def now():
         return server_start + timedelta(seconds=elapsed())
@@ -3713,19 +3713,19 @@ def test_expiry_retry_keeps_the_user_cancellation_observed_before_a_watchdog_tim
     path = f'/v1/isolates/{first}'
     expiry = '2026-12-08T12:00:22.800Z'
     base = datetime(2026, 12, 8, 12, 0, tzinfo=timezone.utc)
-    start = monotonic()
+    start = perf_counter()
     phase = 20.
     allocations = []
     cancel_token, sent, release_cancel = (threading.Event() for _ in range(3))
     finished = False
     token = ConditionToken(cancel_token.is_set, caching=False)
     schedule = _Lease._schedule_renewal
-    clock = SimpleNamespace(monotonic=lambda: monotonic() - start + phase, sleep=sleep)
+    clock = SimpleNamespace(perf_counter=lambda: perf_counter() - start + phase, sleep=sleep)
     for module in (api_module, isolate_module, manager_module):
         monkeypatch.setattr(module, 'time', clock)
 
     def headers():
-        return {'Date': format_datetime(base + timedelta(seconds=clock.monotonic()), usegmt=True)}
+        return {'Date': format_datetime(base + timedelta(seconds=clock.perf_counter()), usegmt=True)}
 
     def defer_renewal(lease, reply, payload):
         schedule(lease, reply, payload)
@@ -4064,7 +4064,7 @@ def test_stale_expiry_does_not_end_a_chain_after_an_ordinary_result(entrypoint, 
     current_expiry = '2026-12-08T12:00:39.500Z' if externally_renewed else expiry
     later = {'Date': 'Tue, 08 Dec 2026 12:00:32 GMT'}
     delay = 0
-    clock = SimpleNamespace(monotonic=lambda: monotonic() + delay, sleep=sleep)
+    clock = SimpleNamespace(perf_counter=lambda: perf_counter() + delay, sleep=sleep)
     for module in (api_module, isolate_module, manager_module):
         monkeypatch.setattr(module, 'time', clock)
     commands = []
@@ -4642,7 +4642,7 @@ def test_local_expiry_rechecks_the_original_isolate_before_replaying_an_accepted
     expiry = '2026-12-08T12:00:20.250Z' if source == 'timer' else '2026-12-08T12:00:30.250Z'
     new_expiry = '2026-12-08T12:01:00Z'
     clock = threading.local()
-    monotonic = isolate_module.time.monotonic
+    perf_counter = isolate_module.time.perf_counter
 
     def schedule(lease, reply, payload):
         # Delay processing a captured renewal acknowledgement until after its lease would expire.
@@ -4704,7 +4704,7 @@ def test_local_expiry_rechecks_the_original_isolate_before_replaying_an_accepted
             observed_at, observed_expiry = '12:01:01', new_expiry
         return httpx.Response(200, headers={'Date': f'Tue, 08 Dec 2026 {observed_at} GMT'}, json=isolate_payload(api_stub, expires_at=observed_expiry))
 
-    monkeypatch.setattr(isolate_module, 'time', SimpleNamespace(monotonic=lambda: monotonic() + getattr(clock, 'delay', 0)))
+    monkeypatch.setattr(isolate_module, 'time', SimpleNamespace(perf_counter=lambda: perf_counter() + getattr(clock, 'delay', 0)))
     monkeypatch.setattr(_Lease, '_schedule_renewal', schedule)
     api_stub.routes['POST', '/v1/isolates'] = allocate
     api_stub.routes['POST', f'{path}/renew'] = renew
@@ -8510,7 +8510,7 @@ def test_cancelled_result_uses_status_while_the_cancel_response_is_pending(evide
         return httpx.Response(503 if evidence == 'unavailable' else 200, json=[status])
 
     if retrying:
-        monkeypatch.setattr(api_module, 'time', SimpleNamespace(monotonic=monotonic, sleep=backoff))
+        monkeypatch.setattr(api_module, 'time', SimpleNamespace(perf_counter=perf_counter, sleep=backoff))
     api_stub.routes['POST', '/v1/isolates'] = lambda _request: httpx.Response(202, headers={'Date': SERVER_DATE}, json=isolate_payload(api_stub))
     api_stub.routes['POST', '/v1/commands/cancel'] = cancel
     api_stub.routes['POST', '/v1/commands/results'] = poll
@@ -8708,7 +8708,8 @@ def test_host_loss_does_not_replay_the_successful_chain_prefix(entrypoint, polic
     assert len(tracked_leases) == 1
 
 
-def test_confirmed_expiry_can_still_retry_a_chain_after_a_completed_step(configured, api_stub, tracked_leases):
+@pytest.mark.parametrize('history_available', [False, True])
+def test_confirmed_expiry_can_still_retry_a_chain_after_a_completed_step(history_available, configured, api_stub, tracked_leases):
     commands = []
 
     def submit(request):
@@ -8723,6 +8724,9 @@ def test_confirmed_expiry_can_still_retry_a_chain_after_a_completed_step(configu
     api_stub.routes['POST', f'/v1/isolates/{api_stub.isolate_id}/commands'] = submit
     api_stub.routes['GET', f'/v1/isolates/{api_stub.isolate_id}'] = lambda _request: httpx.Response(200, json=isolate_payload(api_stub, 'destroying'))
     api_stub.routes['POST', '/v1/commands/results'] = poll
+    if not history_available:
+        api_stub.routes['GET', f'/v1/commands/{api_stub.command_id}'] = lambda _request: httpx.Response(503)
+        api_stub.routes['POST', '/v1/commands/statuses'] = lambda _request: httpx.Response(503)
     outputs = configured.chain('first', 'next', state=b'state', infrastructure_retries=1)
     assert len(outputs) == 2
     assert all(output.success for output in outputs)
@@ -9163,7 +9167,8 @@ def test_expiry_checks_completed_prefix_when_cancel_response_is_uncertain(status
 @pytest.mark.parametrize('expiry_source', ['local-timer', 'delayed-renewal', 'previously-observed'])
 def test_known_deletion_cannot_be_reclassified_as_ttl_for_an_accepted_command(expiry_source, configured, api_stub, tracked_leases, monkeypatch):
     configured.settings.retry_attempts = 2
-    configured.settings.renew_interval = 0.02
+    if expiry_source == 'delayed-renewal':
+        configured.settings.renew_interval = 0.02
     path = f'/v1/isolates/{api_stub.isolate_id}'
     worker_captured = threading.Event()
     submitted = threading.Event()
@@ -9853,7 +9858,7 @@ def test_an_acknowledgement_for_a_different_isolate_is_not_polled_or_cancelled(a
 
 def test_a_delayed_successful_renewal_keeps_a_fresh_lease_live(configured, api_stub, monkeypatch):
     local_time = [100.0]
-    clock = SimpleNamespace(monotonic=lambda: local_time[0])
+    clock = SimpleNamespace(perf_counter=lambda: local_time[0])
     monkeypatch.setattr(api_module, 'time', clock)
     monkeypatch.setattr(isolate_module, 'time', clock)
     configured.settings.request_timeout = 20
@@ -10309,15 +10314,24 @@ def test_snapshot_reconciles_expiry_by_original_operation_id_during_retirement(o
     assert sum(r.method == 'DELETE' and r.url.path == isolate_path for r in api_stub.requests) == 1
 
 
-@pytest.mark.parametrize(('host_lost', 'completed'), [(False, False), (True, False), (True, True)])
-def test_snapshot_rechecks_original_id_when_loss_and_the_local_deadline_race(host_lost, completed, configured, api_stub):
+@pytest.mark.parametrize('outcome', ['timeout', 'timeout-after-wait', 'lost', 'completed'])
+def test_snapshot_rechecks_original_id_when_loss_and_the_local_deadline_race(outcome, configured, api_stub, monkeypatch):
     configured.settings.renew_interval = 0.02
-    configured.settings.operation_timeout = 0.04
+    configured.settings.operation_timeout = 1
+    host_lost = outcome in ('lost', 'completed')
     isolate_path = f'/v1/isolates/{api_stub.isolate_id}'
     operation_path = f'/v1/operations/{api_stub.operation_id}'
     polling = threading.Event()
     polls = []
     snapshot = {'id': api_stub.operation_id, 'isolate_id': api_stub.isolate_id, 'kind': 'snapshot', 'status': 'accepted'}
+    offset = 0.0
+    clock = SimpleNamespace(perf_counter=lambda: perf_counter() + offset, sleep=sleep)
+    monkeypatch.setattr(api_module, 'time', clock)
+    monkeypatch.setattr(isolate_module, 'time', clock)
+
+    def advance_deadline(_timeout=None):
+        nonlocal offset
+        offset = 2.0
 
     def renew(_request):
         if host_lost and polling.is_set():
@@ -10325,22 +10339,25 @@ def test_snapshot_rechecks_original_id_when_loss_and_the_local_deadline_race(hos
         return httpx.Response(200, json=isolate_payload(api_stub))
 
     with configured.scope as isolate:
+        if outcome == 'timeout-after-wait':
+            monkeypatch.setattr(isolate._lease.stop, 'wait', advance_deadline)
+
         def poll(request):
             polls.append(request.url.path)
             if len(polls) == 1:
                 polling.set()
                 if host_lost:
                     assert isolate._lease.stop.wait(2)
-                # The pending response arrives after the entire local snapshot budget.
-                threading.Event().wait(configured.settings.operation_timeout)
-            elif completed:
+                if outcome != 'timeout-after-wait':
+                    advance_deadline()
+            elif outcome == 'completed':
                 return httpx.Response(200, json={**snapshot, 'status': 'completed', 'artifact_id': api_stub.artifact_id})
             return httpx.Response(200, json=snapshot)
 
         api_stub.routes['POST', f'{isolate_path}/renew'] = renew
         api_stub.routes['GET', isolate_path] = lambda _request: httpx.Response(200, json=isolate_payload(api_stub, 'failed', error='agent_lease_expired'))
         api_stub.routes['GET', operation_path] = poll
-        if completed:
+        if outcome == 'completed':
             assert isolate.read() == api_stub.content
         else:
             with pytest.raises(IsolateLostError if host_lost else OperationTimeoutError):
@@ -10618,11 +10635,15 @@ def test_cleanup_errors_without_confirmed_loss_or_without_permission_are_still_r
     (503, 202, None, 2), ('not-sent', 202, None, 2), (503, 503, ServerUnavailableError, 2),
     (403, 202, PermissionDeniedError, 1), (202, 202, None, 1),
 ])
-def test_kill_retries_a_transient_diagnostic_delete(diagnostic, explicit, error, requests, configured, api_stub):  # noqa: PLR0913
+def test_kill_retries_a_transient_diagnostic_delete(diagnostic, explicit, error, requests, configured, api_stub, monkeypatch):  # noqa: PLR0913
     configured.settings.retry_attempts = 1
     path = f'/v1/isolates/{api_stub.isolate_id}'
     outcomes = iter((diagnostic, explicit))
     deletes = []
+    clock = [100.0]
+    timer = SimpleNamespace(monotonic=lambda: 100.0, perf_counter=lambda: clock[0], sleep=sleep)
+    monkeypatch.setattr(api_module, 'time', timer)
+    monkeypatch.setattr(isolate_module, 'time', timer)
 
     def submit(request):
         raise httpx.ConnectError('Command submission was not sent.', request=request)
@@ -10639,7 +10660,8 @@ def test_kill_retries_a_transient_diagnostic_delete(diagnostic, explicit, error,
     isolate = configured.get(b'state')
     with pytest.raises(ServerUnavailableError):
         isolate.run('work')
-    between_deletes = monotonic()
+    between_deletes = clock[0]
+    clock[0] += 0.001  # The explicit DELETE falls within the same tick of the coarse clock.
     if error is None:
         isolate.kill()
     else:
@@ -10703,7 +10725,7 @@ def test_repeated_delete_ack_does_not_reclassify_our_own_deletion(configured, ap
             raise httpx.ReadError('The server deleted the isolate before its response was lost.', request=request)
         return state(202)
 
-    monkeypatch.setattr(api_module, 'time', SimpleNamespace(monotonic=lambda: monotonic() + offset, sleep=sleep))
+    monkeypatch.setattr(api_module, 'time', SimpleNamespace(perf_counter=lambda: perf_counter() + offset, sleep=sleep))
     api_stub.routes['POST', '/v1/isolates'] = lambda _request: state(202)
     api_stub.routes['POST', f'{path}/commands'] = submit
     api_stub.routes['GET', path] = lambda _request: state(200)
@@ -11644,8 +11666,8 @@ def test_completed_worker_token_without_side_effects_does_not_block_later_lease_
 
     def finish_worker_check():
         release.set()
-        deadline = monotonic() + 2
-        while monotonic() < deadline:
+        deadline = perf_counter() + 2
+        while perf_counter() < deadline:
             lease = tracked_leases[0]
             with lease.lock:
                 if not lease._checking_token:

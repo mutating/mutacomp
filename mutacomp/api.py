@@ -99,6 +99,7 @@ class ServerClock:
 class Reply:
     content: bytes
     headers: Mapping[str, str]
+    # Use the lease's high-resolution clock so nearby HTTP events can be ordered on Windows.
     sent_at: float
     received_at: float
     headers_at: float
@@ -276,13 +277,13 @@ class API:
         while True:
             # HTTPX serializes the body before the request can reach the transport.
             request = self._client.build_request(method, url, headers=headers, json=payload, content=content)
-            sent_at = time.monotonic()
+            sent_at = time.perf_counter()
             first_possible_send = earlier_send if earlier_send is not None else sent_at
             if on_possible_send is not None:
                 on_possible_send(first_possible_send)
             try:
                 with closing(self._client.send(request, stream=True)) as response:
-                    headers_at = time.monotonic()
+                    headers_at = time.perf_counter()
                     receipt = Reply(b'', dict(response.headers), sent_at, headers_at, headers_at, first_possible_send)
                     self._check_response(response, receipt, key, isolate_conflict_details)
                     if body != 'skip':
@@ -339,12 +340,12 @@ class API:
     def _read_reply(self, response: httpx.Response, receipt: Reply, limit: int, key: Optional[str] = None) -> Reply:
         data = bytearray()
         for chunk in response.iter_bytes():
-            if time.monotonic() - receipt.sent_at > self.settings.request_timeout:
+            if time.perf_counter() - receipt.sent_at > self.settings.request_timeout:
                 raise ServerUnavailableError('The API response exceeded its time budget.', idempotency_key=key)
             data.extend(chunk)
             if len(data) > limit:
                 raise ProtocolError('The API response exceeds the configured size limit.')
-        return replace(receipt, content=bytes(data), received_at=time.monotonic())
+        return replace(receipt, content=bytes(data), received_at=time.perf_counter())
 
     def _conflict_detail(self, response: httpx.Response, receipt: Reply, details: Tuple[str, ...]) -> Optional[str]:
         try:
