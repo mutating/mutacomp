@@ -5012,26 +5012,23 @@ def test_expired_acceptance_respects_a_confirmed_user_cancellation(entrypoint, s
 
 @pytest.mark.parametrize('entrypoint', ['chain', 'reuse-pool'])
 @pytest.mark.parametrize(('external', 'batch_available'), [(True, True), (True, False), (False, True), (False, False)])
-def test_completed_command_preserves_its_prefix_even_if_retirement_may_have_canceled_it(entrypoint, external, batch_available, configured, api_stub, tracked_leases, monkeypatch):  # noqa: PLR0913
+def test_completed_command_preserves_its_prefix_even_if_retirement_may_have_canceled_it(entrypoint, external, batch_available, configured, api_stub, tracked_leases, monkeypatch):  # noqa: PLR0913, PLR0915
     configured.settings.retry_attempts = 1
+    configured.settings.renew_interval = 0.001
     first_id, next_id = api_stub.isolate_id, str(uuid4())
     path = f'/v1/isolates/{first_id}'
     expiry = '2026-12-08T12:00:21.250Z'
-    headers = {'Date': 'Tue, 08 Dec 2026 12:00:21 GMT'}
+    later = {'Date': 'Tue, 08 Dec 2026 12:00:22 GMT'}
     deleting = threading.Event()
+    submitted = threading.Event()
     allocated = []
-    # Keep the retirement well before this cancellation so a slow runner cannot turn it into an external one.
-    terminal = {
-        'id': api_stub.command_id, 'isolate_id': first_id, 'status': 'completed', 'cancel_reason': 'isolate_deleted',
-        'finished_at': '2026-12-08T12:00:21.500Z' if external else '2026-12-08T12:00:23.500Z',
-    }
-    cancellation = '2026-12-08T12:00:20.800Z' if external else '2026-12-08T12:00:24.000Z'
-    original_schedule = _Lease._schedule_renewal
+    terminal = {'id': api_stub.command_id, 'isolate_id': first_id, 'status': 'completed', 'cancel_reason': 'isolate_deleted'}
+    original_delete_once = _Lease._delete_once
 
-    def schedule(lease, reply, payload):
-        original_schedule(lease, reply, payload)
-        if lease.isolate_id == first_id:
-            lease.renew_at = lease.deadline + 1
+    def delete_once(lease):
+        original_delete_once(lease)
+        # Model the event order directly instead of encoding it in wall-clock margins.
+        lease._delete_started_at = float('inf') if external else float('-inf')
 
     def allocate(_request):
         api_stub.isolate_id = next_id if allocated else first_id
@@ -5039,6 +5036,20 @@ def test_completed_command_preserves_its_prefix_even_if_retirement_may_have_canc
         if api_stub.isolate_id == first_id:
             return httpx.Response(202, headers={'Date': SERVER_DATE}, json=isolate_payload(api_stub, expires_at=expiry))
         return httpx.Response(202, json=isolate_payload(api_stub))
+
+    def submit(_request):
+        submitted.set()
+        return httpx.Response(202, json={
+            'id': api_stub.command_id, 'isolate_id': api_stub.isolate_id,
+            'status': 'queued', 'queued_deadline': LIVE_EXPIRY,
+        })
+
+    def renew(_request):
+        assert submitted.wait(2)
+        return httpx.Response(409, headers=later, json={'detail': 'Isolate is no longer renewable'})
+
+    def inspect(_request):
+        return httpx.Response(200, headers=later, json=isolate_payload(api_stub, expires_at=expiry))
 
     def poll(_request):
         if api_stub.isolate_id == next_id:
@@ -5048,17 +5059,20 @@ def test_completed_command_preserves_its_prefix_even_if_retirement_may_have_canc
 
     def delete(_request):
         deleting.set()
-        return httpx.Response(202, headers=headers, json=isolate_payload(api_stub, 'destroying', expires_at=expiry))
+        return httpx.Response(202, headers=later, json=isolate_payload(api_stub, 'destroying', expires_at=expiry))
 
-    monkeypatch.setattr(_Lease, '_schedule_renewal', schedule)
+    monkeypatch.setattr(_Lease, '_delete_once', delete_once)
     api_stub.routes['POST', '/v1/isolates'] = allocate
+    api_stub.routes['POST', f'{path}/commands'] = submit
+    api_stub.routes['POST', f'/v1/isolates/{next_id}/commands'] = submit
+    api_stub.routes['POST', f'{path}/renew'] = renew
+    api_stub.routes['GET', path] = inspect
     api_stub.routes['POST', '/v1/commands/results'] = poll
-    api_stub.routes['POST', '/v1/commands/statuses'] = lambda _request: httpx.Response(200, headers=headers, json=[terminal]) if batch_available and deleting.is_set() else httpx.Response(503)
+    api_stub.routes['POST', '/v1/commands/statuses'] = lambda _request: httpx.Response(200, headers=later, json=[terminal]) if batch_available and deleting.is_set() else httpx.Response(503)
     api_stub.routes['GET', f'/v1/commands/{api_stub.command_id}'] = lambda _request: (
-        httpx.Response(200, headers=headers, json={**terminal, 'cancel_requested_at': cancellation}) if deleting.is_set() else httpx.Response(503)
+        httpx.Response(200, headers=later, json=terminal) if deleting.is_set() else httpx.Response(503)
     )
     api_stub.routes['POST', '/v1/commands/cancel'] = lambda _request: httpx.Response(503)
-    api_stub.routes['GET', path] = lambda _request: httpx.Response(503)
     api_stub.routes['DELETE', path] = delete
     def invoke():
         if entrypoint == 'reuse-pool':
