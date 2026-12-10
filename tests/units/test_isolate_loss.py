@@ -5020,8 +5020,12 @@ def test_completed_command_preserves_its_prefix_even_if_retirement_may_have_canc
     headers = {'Date': 'Tue, 08 Dec 2026 12:00:21 GMT'}
     deleting = threading.Event()
     allocated = []
-    terminal = {'id': api_stub.command_id, 'isolate_id': first_id, 'status': 'completed', 'cancel_reason': 'isolate_deleted', 'finished_at': '2026-12-08T12:00:21.500Z'}
-    cancellation = '2026-12-08T12:00:20.800Z' if external else '2026-12-08T12:00:21.350Z'
+    # Keep the retirement well before this cancellation so a slow runner cannot turn it into an external one.
+    terminal = {
+        'id': api_stub.command_id, 'isolate_id': first_id, 'status': 'completed', 'cancel_reason': 'isolate_deleted',
+        'finished_at': '2026-12-08T12:00:21.500Z' if external else '2026-12-08T12:00:23.500Z',
+    }
+    cancellation = '2026-12-08T12:00:20.800Z' if external else '2026-12-08T12:00:24.000Z'
     original_schedule = _Lease._schedule_renewal
 
     def schedule(lease, reply, payload):
