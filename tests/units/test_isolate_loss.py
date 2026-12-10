@@ -1755,6 +1755,12 @@ def test_late_lease_read_denial_takes_precedence_over_inferred_expiry(entrypoint
     expiry = '2026-12-08T12:00:20.350Z'
     deleting = threading.Event()
     schedule = _Lease._schedule_renewal
+    perf_counter = isolate_module.time.perf_counter
+    timer_paused = threading.Event()
+    timer_paused.set()
+
+    def paced_perf_counter():
+        return perf_counter() - (10 if timer_paused.is_set() else 0)
 
     def defer_renewal(lease, reply, payload):
         schedule(lease, reply, payload)
@@ -1772,9 +1778,11 @@ def test_late_lease_read_denial_takes_precedence_over_inferred_expiry(entrypoint
         return httpx.Response(202, json=isolate_payload(api_stub, 'destroying', expires_at=expiry))
 
     def poll(_request):
+        timer_paused.clear()
         assert tracked_leases[0].stop.wait(2)
         return httpx.Response(503)
 
+    monkeypatch.setattr(isolate_module, 'time', SimpleNamespace(perf_counter=paced_perf_counter, sleep=sleep))
     monkeypatch.setattr(_Lease, '_schedule_renewal', defer_renewal)
     api_stub.routes['POST', '/v1/isolates'] = lambda _request: httpx.Response(202, headers={'Date': SERVER_DATE}, json=isolate_payload(api_stub, expires_at=expiry))
     api_stub.routes['GET', path] = inspect
@@ -1782,6 +1790,8 @@ def test_late_lease_read_denial_takes_precedence_over_inferred_expiry(entrypoint
     api_stub.routes['POST', '/v1/commands/results'] = poll
     api_stub.routes['POST', '/v1/commands/statuses'] = lambda _request: httpx.Response(503)
     isolate = configured.get(b'state')
+    if entrypoint not in ('accepted', 'confirmed'):
+        timer_paused.clear()
     try:
         if entrypoint == 'confirmed':
             tracked_leases[0].fail(IsolateLeaseExpiredError('The server confirmed expiry.'))
@@ -2019,22 +2029,31 @@ def test_inferred_expiry_checks_the_retired_lease_before_leaving_work(entrypoint
     operation = {'id': api_stub.operation_id, 'isolate_id': api_stub.isolate_id, 'kind': 'snapshot'}
     schedule = _Lease._schedule_renewal
     expiry = '2026-12-08T12:00:20.350Z'
+    perf_counter = isolate_module.time.perf_counter
+    timer_paused = threading.Event()
+    timer_paused.set()
+
+    def paced_perf_counter():
+        return perf_counter() - (10 if timer_paused.is_set() else 0)
 
     def defer_renewal(lease, reply, payload):
         schedule(lease, reply, payload)
         lease.renew_at = lease.deadline + 1
 
     def reject(_request):
+        timer_paused.clear()
         assert tracked_leases[0].stop.wait(2)
         return httpx.Response(409, json={'detail': 'Agent is not accepting work'})
 
     def fail_snapshot(_request):
+        timer_paused.clear()
         assert tracked_leases[0].stop.wait(2)
         finished_at = {
             'snapshot-failed-earlier': '2026-12-08T12:00:20.100Z', 'snapshot-failed': '2026-12-08T12:00:20.390Z',
         }.get(entrypoint)
         return httpx.Response(200, json={**operation, 'status': 'failed', 'error': 'snapshot_failed', 'finished_at': finished_at})
 
+    monkeypatch.setattr(isolate_module, 'time', SimpleNamespace(perf_counter=paced_perf_counter, sleep=sleep))
     monkeypatch.setattr(_Lease, '_schedule_renewal', defer_renewal)
     api_stub.routes['POST', '/v1/isolates'] = lambda _request: httpx.Response(202, headers={'Date': SERVER_DATE}, json=isolate_payload(
         api_stub, expires_at=expiry,
@@ -2051,6 +2070,7 @@ def test_inferred_expiry_checks_the_retired_lease_before_leaving_work(entrypoint
         api_stub.routes['GET', f'/v1/operations/{api_stub.operation_id}'] = fail_snapshot
     with configured.scope(state=b'state') as isolate:
         if entrypoint in ('run', 'snapshot', 'benchmarks'):
+            timer_paused.clear()
             assert tracked_leases[0].stop.wait(2)
         if entrypoint in ('snapshot-failed', 'snapshot-failed-earlier'):
             expected = IsolateUnavailableError
@@ -3638,6 +3658,12 @@ def test_expiry_preserves_a_prefix_with_reported_user_cancellation(entrypoint, i
     canceled = threading.Event()
     schedule, abort = _Lease._schedule_renewal, _Lease.abort
     cancellation_sent = False
+    perf_counter = isolate_module.time.perf_counter
+    timer_paused = threading.Event()
+    timer_paused.set()
+
+    def paced_perf_counter():
+        return perf_counter() - (10 if timer_paused.is_set() else 0)
 
     def defer_renewal(lease, reply, payload):
         schedule(lease, reply, payload)
@@ -3659,6 +3685,7 @@ def test_expiry_preserves_a_prefix_with_reported_user_cancellation(entrypoint, i
         command = json.loads(request.content)['command']
         submissions.append(command)
         if command == 'second':
+            timer_paused.clear()
             assert tracked_leases[0].stop.wait(2)
             return httpx.Response(409, json={'detail': 'Isolate is not ready'})
         return httpx.Response(202, json={'id': api_stub.command_id, 'isolate_id': first, 'status': 'queued', 'queued_deadline': LIVE_EXPIRY})
@@ -3685,6 +3712,7 @@ def test_expiry_preserves_a_prefix_with_reported_user_cancellation(entrypoint, i
             return result(api_stub, 'cancelled', returncode=None, stdout=None, stderr=None, error='user')
         return httpx.Response(503)
 
+    monkeypatch.setattr(isolate_module, 'time', SimpleNamespace(perf_counter=paced_perf_counter, sleep=sleep))
     monkeypatch.setattr(_Lease, '_schedule_renewal', defer_renewal)
     monkeypatch.setattr(_Lease, 'abort', race_with_another_client)
     api_stub.routes['POST', '/v1/isolates'] = allocate
@@ -4657,7 +4685,14 @@ def test_local_expiry_rechecks_the_original_isolate_before_replaying_an_accepted
     expiry = '2026-12-08T12:00:20.250Z' if source == 'timer' else '2026-12-08T12:00:30.250Z'
     new_expiry = '2026-12-08T12:01:00Z'
     clock = threading.local()
+    timer_paused = threading.Event()
+    timer_paused.set()
     perf_counter = isolate_module.time.perf_counter
+
+    def paced_perf_counter():
+        if source == 'timer' and timer_paused.is_set():
+            return perf_counter() - 10
+        return perf_counter() + getattr(clock, 'delay', 0)
 
     def schedule(lease, reply, payload):
         # Delay processing a captured renewal acknowledgement until after its lease would expire.
@@ -4681,6 +4716,8 @@ def test_local_expiry_rechecks_the_original_isolate_before_replaying_an_accepted
         if api_stub.isolate_id == replacement_id:
             return result(api_stub, stdout='fresh output')
         polling.set()
+        if source == 'timer':
+            timer_paused.clear()
         if source != 'read-only-observation':
             assert tracked_leases[0].stop.wait(2)
         return httpx.Response(503)
@@ -4719,7 +4756,7 @@ def test_local_expiry_rechecks_the_original_isolate_before_replaying_an_accepted
             observed_at, observed_expiry = '12:01:01', new_expiry
         return httpx.Response(200, headers={'Date': f'Tue, 08 Dec 2026 {observed_at} GMT'}, json=isolate_payload(api_stub, expires_at=observed_expiry))
 
-    monkeypatch.setattr(isolate_module, 'time', SimpleNamespace(perf_counter=lambda: perf_counter() + getattr(clock, 'delay', 0)))
+    monkeypatch.setattr(isolate_module, 'time', SimpleNamespace(perf_counter=paced_perf_counter))
     monkeypatch.setattr(_Lease, '_schedule_renewal', schedule)
     api_stub.routes['POST', '/v1/isolates'] = allocate
     api_stub.routes['POST', f'{path}/renew'] = renew
@@ -4930,6 +4967,12 @@ def test_expired_acceptance_respects_a_confirmed_user_cancellation(entrypoint, s
     receipt = {'id': api_stub.command_id, 'isolate_id': first_id, 'status': 'cancel_requested', 'cancel_reason': 'user', 'queued_deadline': LIVE_EXPIRY}
     original_schedule = _Lease._schedule_renewal
     expiry = '2026-12-08T12:00:21.250Z' if source.startswith('earlier-external') else '2026-12-08T12:00:20.350Z'
+    perf_counter = isolate_module.time.perf_counter
+    timer_paused = threading.Event()
+    timer_paused.set()
+
+    def paced_perf_counter():
+        return perf_counter() - (10 if timer_paused.is_set() else 0)
 
     def schedule(lease, reply, payload):
         original_schedule(lease, reply, payload)
@@ -4954,6 +4997,7 @@ def test_expired_acceptance_respects_a_confirmed_user_cancellation(entrypoint, s
     def poll(_request):
         if api_stub.isolate_id == next_id:
             return result(api_stub, stdout='new attempt')
+        timer_paused.clear()
         assert tracked_leases[0].stop.wait(2)
         return httpx.Response(503)
 
@@ -4984,6 +5028,7 @@ def test_expired_acceptance_respects_a_confirmed_user_cancellation(entrypoint, s
         deleting.set()
         return httpx.Response(202 if source == 'replayed-ack' else 503)
 
+    monkeypatch.setattr(isolate_module, 'time', SimpleNamespace(perf_counter=paced_perf_counter, sleep=sleep))
     monkeypatch.setattr(_Lease, '_schedule_renewal', schedule)
     api_stub.routes['POST', '/v1/isolates'] = allocate
     api_stub.routes['POST', f'{path}/commands'] = submit
@@ -5416,6 +5461,12 @@ def test_expiry_is_rechecked_between_steps_and_independent_pool_tasks(entrypoint
     polling = threading.Event()
     first_saved = threading.Event()
     original_schedule = _Lease._schedule_renewal
+    perf_counter = isolate_module.time.perf_counter
+    timer_paused = threading.Event()
+    timer_paused.set()
+
+    def paced_perf_counter():
+        return perf_counter() - (10 if timer_paused.is_set() else 0)
 
     def schedule(lease, reply, payload):
         original_schedule(lease, reply, payload)
@@ -5438,6 +5489,7 @@ def test_expiry_is_rechecked_between_steps_and_independent_pool_tasks(entrypoint
         if api_stub.isolate_id == replacement_id:
             return result(api_stub, stdout='fresh output')
         polling.set()
+        timer_paused.clear()
         assert tracked_leases[0].stop.wait(2)
         first_saved.set()
         return result(api_stub, stdout='saved first step') if chain else httpx.Response(503)
@@ -5455,6 +5507,7 @@ def test_expiry_is_rechecked_between_steps_and_independent_pool_tasks(entrypoint
             api_stub, observations[-1], expires_at=expires_at, error='agent_lease_expired' if lost else None,
         ))
 
+    monkeypatch.setattr(isolate_module, 'time', SimpleNamespace(perf_counter=paced_perf_counter, sleep=sleep))
     monkeypatch.setattr(_Lease, '_schedule_renewal', schedule)
     api_stub.routes['POST', '/v1/isolates'] = allocate
     api_stub.routes['POST', f'{path}/commands'] = submit
@@ -10255,6 +10308,12 @@ def test_snapshot_checks_lease_and_original_operation_after_a_stale_deadline(out
     checked = threading.Event()
     original_schedule = _Lease._schedule_renewal
     source = {'id': api_stub.operation_id, 'isolate_id': api_stub.isolate_id, 'kind': 'snapshot'}
+    perf_counter = isolate_module.time.perf_counter
+    timer_paused = threading.Event()
+    timer_paused.set()
+
+    def paced_perf_counter():
+        return perf_counter() - (10 if timer_paused.is_set() else 0)
 
     def schedule(lease, reply, payload):
         original_schedule(lease, reply, payload)
@@ -10264,6 +10323,7 @@ def test_snapshot_checks_lease_and_original_operation_after_a_stale_deadline(out
         checked.set()
         return httpx.Response(200, headers={'Date': SERVER_DATE}, json=isolate_payload(api_stub, expires_at='2026-12-08T12:01:00Z'))
 
+    monkeypatch.setattr(isolate_module, 'time', SimpleNamespace(perf_counter=paced_perf_counter, sleep=sleep))
     monkeypatch.setattr(_Lease, '_schedule_renewal', schedule)
     api_stub.routes['POST', '/v1/isolates'] = lambda _request: httpx.Response(
         202, headers={'Date': SERVER_DATE}, json=isolate_payload(api_stub, expires_at='2026-12-08T12:00:20.250Z'),
@@ -10273,6 +10333,7 @@ def test_snapshot_checks_lease_and_original_operation_after_a_stale_deadline(out
         def poll(request):
             polls.append(request.url.path)
             if len(polls) == 1:
+                timer_paused.clear()
                 assert isolate._lease.stop.wait(2)
                 return httpx.Response(200, json={**source, 'status': 'accepted'})
             if outcome == 'obsolete':
@@ -10308,6 +10369,12 @@ def test_snapshot_reconciles_expiry_by_original_operation_id_during_retirement(o
     retiring = threading.Event()
     polls = []
     original_schedule = _Lease._schedule_renewal
+    perf_counter = isolate_module.time.perf_counter
+    timer_paused = threading.Event()
+    timer_paused.set()
+
+    def paced_perf_counter():
+        return perf_counter() - (10 if timer_paused.is_set() else 0)
 
     def schedule(lease, reply, payload):
         original_schedule(lease, reply, payload)
@@ -10320,12 +10387,14 @@ def test_snapshot_reconciles_expiry_by_original_operation_id_during_retirement(o
             error='agent_lease_expired' if outcome == 'host-lost' else None,
         ))
 
+    monkeypatch.setattr(isolate_module, 'time', SimpleNamespace(perf_counter=paced_perf_counter, sleep=sleep))
     monkeypatch.setattr(_Lease, '_schedule_renewal', schedule)
     api_stub.routes['POST', '/v1/isolates'] = lambda _request: httpx.Response(202, headers={'Date': SERVER_DATE}, json=isolate_payload(api_stub, expires_at=expiry))
     api_stub.routes['GET', isolate_path] = lambda _request: httpx.Response(503)
     api_stub.routes['DELETE', isolate_path] = delete
     with configured.scope(state=b'state') as isolate:
         def poll(request):
+            timer_paused.clear()
             assert isolate._lease.stop.wait(2)
             polls.append((request.url.path, retiring.is_set()))
             finished_at = {
