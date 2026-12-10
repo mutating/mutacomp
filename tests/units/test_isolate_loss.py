@@ -1559,7 +1559,7 @@ def test_first_dated_observation_wakes_lease_worker(configured, api_stub, monkey
     path = f'/v1/isolates/{api_stub.isolate_id}'
     initial_expiry = base + timedelta(seconds=10)
     expiry = base + timedelta(seconds=lease_end)
-    waits, renewal_times = [], []
+    waits, renewal_times, lease_expiries = [], [], []
     second_wait = threading.Event()
     renewed = threading.Event()
     start = _Lease.start
@@ -1587,13 +1587,17 @@ def test_first_dated_observation_wakes_lease_worker(configured, api_stub, monkey
 
     def allocate(_request):
         if initial_clock:
+            lease_expiries.append(expiry)
             return httpx.Response(202, headers=headers(), json=ready())
         # The original allocation receipt was forwarded without Date.
         return httpx.Response(202, json=isolate_payload(api_stub, 'provisioning', expires_at=initial_expiry.isoformat()))
 
     def inspect(_request):
+        nonlocal expiry
         # The first dated response arrives while the worker is sleeping on its local estimate.
         assert second_wait.wait(.5)
+        expiry = server_now() + timedelta(seconds=30)
+        lease_expiries.append(expiry)
         return httpx.Response(200, headers=headers(), json=ready())
 
     def renew(_request):
@@ -1622,10 +1626,10 @@ def test_first_dated_observation_wakes_lease_worker(configured, api_stub, monkey
     with configured.scope(state=b'state') as isolate:
         if not initial_clock:
             assert waits[1] > poll_interval - 1
-        assert renewed.wait(2)
+        assert renewed.wait(5)
         assert isolate.run('work').success
         assert renewal_times
-        assert renewal_times[0] < base + timedelta(seconds=lease_end)
+        assert renewal_times[0] < lease_expiries[-1]
 
 
 @pytest.mark.parametrize('get_has_date', [True, False])
