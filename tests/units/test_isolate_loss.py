@@ -1544,7 +1544,7 @@ def test_overlapping_renewal_receipts_keep_the_later_lease_version(delayed_versi
 @pytest.mark.parametrize(('initial_clock', 'poll_interval', 'lease_end'), [
     (True, 12, 10), (False, 12, 18), (False, 8.5, 10),
 ])
-def test_first_dated_observation_wakes_lease_worker(configured, api_stub, monkeypatch, initial_clock, poll_interval, lease_end):  # noqa: PLR0913
+def test_first_dated_observation_wakes_lease_worker(configured, api_stub, monkeypatch, initial_clock, poll_interval, lease_end):  # noqa: PLR0913, PLR0915
     scale = 5 if poll_interval == 8.5 else 20
     origin = perf_counter()
     base = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(seconds=30)
@@ -1561,6 +1561,7 @@ def test_first_dated_observation_wakes_lease_worker(configured, api_stub, monkey
     expiry = base + timedelta(seconds=lease_end)
     waits, renewal_times = [], []
     second_wait = threading.Event()
+    renewed = threading.Event()
     start = _Lease.start
 
     def scale_worker_waits(lease):
@@ -1601,7 +1602,8 @@ def test_first_dated_observation_wakes_lease_worker(configured, api_stub, monkey
         if expiry <= now:
             return httpx.Response(409, headers=headers(), json={'detail': 'Isolate is no longer renewable'})
         renewal_times.append(now)
-        expiry = now + timedelta(seconds=10)
+        expiry = now + timedelta(seconds=60)
+        renewed.set()
         return httpx.Response(200, headers=headers(), json=ready())
 
     def submit(_request):
@@ -1620,7 +1622,7 @@ def test_first_dated_observation_wakes_lease_worker(configured, api_stub, monkey
     with configured.scope(state=b'state') as isolate:
         if not initial_clock:
             assert waits[1] > poll_interval - 1
-        clock.sleep(max(0, origin + lease_end + .5 - clock.perf_counter()))
+        assert renewed.wait(2)
         assert isolate.run('work').success
         assert renewal_times
         assert renewal_times[0] < base + timedelta(seconds=lease_end)
