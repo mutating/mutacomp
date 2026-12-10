@@ -1,13 +1,19 @@
 """Public results contain execution data and diagnostics, never API credentials."""
 
 from dataclasses import dataclass
-from typing import Optional
+from datetime import datetime
+from typing import Optional, cast
 
 from throng.abstracts.results import SimpleRunResult
 
 
 @dataclass
 class MutacompResult(SimpleRunResult):
+    # Preserve outcome evidence when a later step encounters lease loss.
+    _isolate_lost = False
+    _cancellation_reported = cast(Optional[bool], False)
+    _timeout_cancel_requested_at = cast(Optional[datetime], None)
+
     id: Optional[str] = None
     status: str = 'cancelled'
     killed_by_token: bool = False

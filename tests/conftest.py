@@ -97,8 +97,13 @@ def api_stub(monkeypatch):
             return httpx.Response(202, json={**isolate, 'status': 'destroying'})
         if path.endswith('/commands'):
             return httpx.Response(202, json={
-                'id': state.command_id, 'queued_deadline': (now + timedelta(seconds=60)).isoformat(),
+                'id': state.command_id, 'isolate_id': state.isolate_id,
+                'queued_deadline': (now + timedelta(seconds=60)).isoformat(),
             })
+        if path == '/v1/commands/statuses':
+            return httpx.Response(200, json=[{
+                'id': state.command_id, 'isolate_id': state.isolate_id, 'status': 'running', 'cancel_reason': None,
+            }])
         if path == '/v1/commands/results':
             return httpx.Response(200, json=[{
                 'id': state.command_id, 'status': 'completed',
@@ -108,8 +113,10 @@ def api_stub(monkeypatch):
             }])
         if path == '/v1/commands/cancel':
             return httpx.Response(202, json=[{'id': state.command_id, 'status': 'cancel_requested'}])
+        if path.startswith('/v1/commands/') and request.method == 'GET':
+            return httpx.Response(503)
         if path.endswith('/snapshots'):
-            return httpx.Response(202, json={'id': state.operation_id})
+            return httpx.Response(202, json={'id': state.operation_id, 'isolate_id': state.isolate_id, 'kind': 'snapshot'})
         if path.endswith(state.operation_id):
             return httpx.Response(200, json={
                 'id': state.operation_id, 'status': 'completed', 'artifact_id': state.artifact_id,

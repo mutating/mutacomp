@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mutacomp"
-version = "0.0.1"
+version = "0.0.2"
 authors = [
   { name="Evgeniy Blinov", email="zheni-b@yandex.ru" },
 ]
@@ -12,7 +12,7 @@ description = 'Run throng commands on Mutating Compute'
 readme = "README.md"
 requires-python = ">=3.8"
 dependencies = [
-    'throng>=0.0.11',
+    'throng>=0.0.13',
     'cantok>=0.0.42',
     'pristan>=0.0.24',
     'skelet>=0.0.21',
