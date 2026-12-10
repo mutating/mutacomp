@@ -10919,7 +10919,7 @@ def test_failed_cleanup_rechecks_expiry_first_discovered_during_cleanup(configur
     'refused', 'read-error', 'connect-error', 'connect-timeout', 'pool-timeout', 'confirmed-loss-receipt', 'receipt-before-send',
     'earlier-finished-at', 'later-finished-at',
 ])
-def test_snapshot_destruction_during_cleanup_uses_the_delete_outcome(delete_result, configured, api_stub, monkeypatch):
+def test_snapshot_destruction_during_cleanup_uses_the_delete_outcome(delete_result, configured, api_stub, monkeypatch):  # noqa: PLR0915
     initial_error = {
         'read-error': httpx.ReadError, 'connect-error': httpx.ConnectError, 'connect-timeout': httpx.ConnectTimeout, 'pool-timeout': httpx.PoolTimeout,
     }.get(delete_result)
@@ -10961,6 +10961,10 @@ def test_snapshot_destruction_during_cleanup_uses_the_delete_outcome(delete_resu
         attribute = isolate._lease.could_have_deleted
 
         def attribute_while_deleting(observed_at):
+            if delete_result == 'later-finished-at':
+                isolate._lease._delete_started_at = observed_at - 1
+            elif delete_result == 'earlier-finished-at':
+                isolate._lease._delete_started_at = observed_at + 1
             observing.set()
             return attribute(observed_at)
 
@@ -10976,8 +10980,6 @@ def test_snapshot_destruction_during_cleanup_uses_the_delete_outcome(delete_resu
             monkeypatch.setattr(isolate._api, 'delete_isolate', wait_before_send)
         read = executor.submit(isolate.read)
         assert polling.wait(2)
-        if timed:
-            threading.Event().wait(0.35)
         destroy = executor.submit(isolate.kill)
         with pytest.raises(IsolateClosedError if delete_result in ('read-error', 'later-finished-at') else IsolateLostError):
             read.result(timeout=3)
