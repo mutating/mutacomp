@@ -12,7 +12,7 @@ description = 'Run throng commands on Mutating Compute'
 readme = "README.md"
 requires-python = ">=3.8"
 dependencies = [
-    'throng>=0.0.12',
+    'throng>=0.0.13',
     'cantok>=0.0.42',
     'pristan>=0.0.24',
     'skelet>=0.0.21',

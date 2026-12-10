@@ -477,14 +477,14 @@ def test_manager_retries_in_new_isolate_when_lease_expires(phase, delete_status,
     })
     api_stub.routes['DELETE', f'/v1/isolates/{first_id}'] = lambda _request: httpx.Response(delete_status)
     if phase in ('pool', 'pool-reuse'):
-        pool = configured.get_pool(size=1, reuse=phase == 'pool-reuse', infrastructure_retries=1, state=b'state')
+        pool = configured.pool(size=1, reuse=phase == 'pool-reuse', infrastructure_retries=1, state=b'state')
         try:
             future = pool.run('work')
         finally:
             pool.kill()
-        assert future.done
+        assert future.done.is_set()
         assert future.exception is None
-        outcome, = future.results
+        outcome, = future.wait(exception=False)
     else:
         outcome = configured.run('work', infrastructure_retries=1, state=b'state')
 

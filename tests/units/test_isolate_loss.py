@@ -1877,7 +1877,7 @@ def test_original_command_read_denial_stops_inferred_expiry_retries(entrypoint, 
         if entrypoint == 'chain':
             return configured.chain('work', 'next', state=b'state', infrastructure_retries=1)[-1]
         if entrypoint == 'reuse-pool':
-            pool = configured.get_pool(size=1, reuse=True, state=b'state', infrastructure_retries=1)
+            pool = configured.pool(size=1, reuse=True, state=b'state', infrastructure_retries=1)
             try:
                 future = pool.run('work')
             finally:
@@ -1977,7 +1977,7 @@ def test_confirmed_expiry_keeps_denial_of_original_command_outcome(entrypoint, l
 
     def invoke():
         if entrypoint == 'reuse-pool':
-            pool = configured.get_pool(size=1, reuse=True, state=b'state', infrastructure_retries=1)
+            pool = configured.pool(size=1, reuse=True, state=b'state', infrastructure_retries=1)
             try:
                 future = pool.run('work')
             finally:
@@ -2168,18 +2168,31 @@ def test_isolate_state_conflict_is_confirmed_by_reading_the_same_isolate(action,
     path = f'/v1/isolates/{api_stub.isolate_id}'
     detail = 'Isolate is no longer renewable' if action == 'renew' else 'Isolate is not ready'
     headers = {} if date is None else {'Date': date}
+    renewal_allowed = threading.Event()
+
+    def renew_conflict(_request):
+        assert renewal_allowed.wait(2)
+        return httpx.Response(409, headers=headers, json={'detail': detail})
+
     if expected is IsolateLeaseExpiredError:
         # The Date also proves expiry of a server-side renewal the client did not observe.
         initial_expiry = '1999-12-31T23:59:40Z' if state['expires_at'] == PAST_EXPIRY else state['expires_at']
         api_stub.routes['POST', '/v1/isolates'] = lambda _request: httpx.Response(
             202, headers={'Date': 'Fri, 31 Dec 1999 23:59:00 GMT'}, json=isolate_payload(api_stub, expires_at=initial_expiry),
         )
+    if action == 'renew' and state.get('expires_at') != PAST_EXPIRY:
+        api_stub.routes['POST', f'{path}/renew'] = renew_conflict
     with configured.scope as isolate:
         api_stub.routes['GET', path] = lambda _request: httpx.Response(200, headers=headers, json=isolate_payload(api_stub, **state))
-        api_stub.routes['POST', f'{path}/{action}'] = lambda _request: httpx.Response(409, headers=headers, json={'detail': detail})
+        if action == 'renew' and state.get('expires_at') != PAST_EXPIRY:
+            api_stub.routes['POST', f'{path}/renew'] = renew_conflict
+        else:
+            api_stub.routes['POST', f'{path}/{action}'] = lambda _request: httpx.Response(409, headers=headers, json={'detail': detail})
         if state.get('expires_at') == PAST_EXPIRY:
             api_stub.routes['POST', f'{path}/renew'] = lambda _request: httpx.Response(409, json={'detail': 'Isolate is no longer renewable'})
         if action == 'renew':
+            if state.get('expires_at') != PAST_EXPIRY:
+                renewal_allowed.set()
             assert isolate._lease.stop.wait(2)
         operation = (lambda: isolate.run('work')) if action == 'commands' else isolate.read
         with pytest.raises(expected) as caught:
@@ -2283,7 +2296,7 @@ def test_rejection_before_command_acceptance_retries_on_a_fresh_isolate(path_nam
     api_stub.routes['DELETE', path] = lambda _request: httpx.Response(cleanup_status)
 
     if path_name in ('pool', 'pool-reuse'):
-        pool = configured.get_pool(size=1, reuse=path_name == 'pool-reuse', state=b'state', infrastructure_retries=1)
+        pool = configured.pool(size=1, reuse=path_name == 'pool-reuse', state=b'state', infrastructure_retries=1)
         try:
             future = pool.run('work')
         finally:
@@ -2378,7 +2391,7 @@ def test_late_cleanup_proof_retries_only_an_unaccepted_sequence_without_a_prefix
         assert caught.value.status_code == (503 if entrypoint == 'uncertain-submit' else 409)
     else:
         if entrypoint in ('pool', 'reuse-pool', 'reuse-pool-prepare'):
-            pool = configured.get_pool(size=1, reuse=entrypoint.startswith('reuse-pool'), state=b'state', infrastructure_retries=1)
+            pool = configured.pool(size=1, reuse=entrypoint.startswith('reuse-pool'), state=b'state', infrastructure_retries=1)
             try:
                 future = pool.run('work')
             finally:
@@ -3406,7 +3419,7 @@ def test_an_unresolved_command_with_a_pending_expiry_cancellation_is_not_replaye
     }])
 
     if entrypoint in ('pool', 'reuse-pool'):
-        pool = configured.get_pool(size=1, reuse=entrypoint == 'reuse-pool', state=b'state', infrastructure_retries=1)
+        pool = configured.pool(size=1, reuse=entrypoint == 'reuse-pool', state=b'state', infrastructure_retries=1)
         try:
             future = pool.run('work')
         finally:
@@ -3488,7 +3501,7 @@ def test_expiry_preserves_an_accepted_command_with_an_unknown_result(entrypoint,
     def invoke():
         if entrypoint == 'run':
             return configured.run('work', state=b'state', infrastructure_retries=1)
-        pool = configured.get_pool(size=1, reuse=True, state=b'state', infrastructure_retries=1)
+        pool = configured.pool(size=1, reuse=True, state=b'state', infrastructure_retries=1)
         try:
             future = pool.run('work')
         finally:
@@ -3587,7 +3600,7 @@ def test_retirement_preserves_terminal_cancellation(entrypoint, case, configured
     def invoke():
         if entrypoint == 'run':
             return configured.run('work', state=b'state', infrastructure_retries=1)
-        pool = configured.get_pool(size=1, reuse=True, state=b'state', infrastructure_retries=1)
+        pool = configured.pool(size=1, reuse=True, state=b'state', infrastructure_retries=1)
         try:
             future = pool.run('work')
         finally:
@@ -3684,7 +3697,7 @@ def test_expiry_preserves_a_prefix_with_reported_user_cancellation(entrypoint, i
     def invoke():
         if entrypoint == 'chain':
             return configured.chain('first', 'second', state=b'state', infrastructure_retries=1)
-        pool = configured.get_pool(size=1, reuse=True, state=b'state', infrastructure_retries=1)
+        pool = configured.pool(size=1, reuse=True, state=b'state', infrastructure_retries=1)
         try:
             future = pool.run(['first', 'second'])
         finally:
@@ -3911,7 +3924,7 @@ def test_expiry_retry_reads_the_cancellation_history_of_a_timed_out_step(entrypo
     def invoke():
         if entrypoint == 'chain':
             return configured.chain('first', 'second', state=b'state', infrastructure_retries=1)
-        pool = configured.get_pool(size=1, reuse=True, state=b'state', infrastructure_retries=1)
+        pool = configured.pool(size=1, reuse=True, state=b'state', infrastructure_retries=1)
         try:
             future = pool.run(['first', 'second'])
         finally:
@@ -4027,7 +4040,7 @@ def test_terminal_timeout_metadata_survives_an_overlapping_cancel_ack(configured
     def invoke():
         if entrypoint == 'chain':
             return configured.chain('first', 'second', state=b'state', infrastructure_retries=1)
-        pool = configured.get_pool(size=1, reuse=True, state=b'state', infrastructure_retries=1)
+        pool = configured.pool(size=1, reuse=True, state=b'state', infrastructure_retries=1)
         try:
             future = pool.run(['first', 'second'])
         finally:
@@ -4114,7 +4127,7 @@ def test_stale_expiry_does_not_end_a_chain_after_an_ordinary_result(entrypoint, 
         else:
             assert [step.stdout for step in configured.chain('first', 'next', state=b'state', infrastructure_retries=1)] == ['first output']
     else:
-        pool = configured.get_pool(size=1, reuse=True, state=b'state', infrastructure_retries=1)
+        pool = configured.pool(size=1, reuse=True, state=b'state', infrastructure_retries=1)
         try:
             future = pool.run(['first', 'next'])
         finally:
@@ -4765,7 +4778,7 @@ def test_an_unreadable_accepted_command_rechecks_inferred_expiry_during_cleanup(
     is_cancelled = isinstance(terminal, str) and ('cancel' in terminal or terminal in ('unknown-dispatch', 'wrong-command-detail'))
     is_pending = isinstance(terminal, str) and terminal.startswith('pending-')
     synthetic = terminal in ('local-cancel', 'external-cancel', 'dispatched-cancel', 'unknown-dispatch', 'wrong-command-detail')
-    expiry = '2026-12-08T12:00:20.350Z'
+    expiry = '2026-12-08T12:00:21.350Z'
     if receipt == 'cached-date-in-delete' or terminal in ('external-cancel', 'pending-external-cancel'):
         expiry = '2026-12-08T12:00:21.250Z'
     if receipt == 'stalled-date-in-delete':
@@ -4865,7 +4878,7 @@ def test_an_unreadable_accepted_command_rechecks_inferred_expiry_during_cleanup(
     if receipt == 'live-lease-after-delete' or (receipt == 'second-cleanup-probe' and entrypoint != 'reuse-pool'):
         expected = ServerUnavailableError
     if entrypoint in ('pool', 'reuse-pool'):
-        pool = configured.get_pool(size=1, reuse=entrypoint == 'reuse-pool', state=b'state', infrastructure_retries=1)
+        pool = configured.pool(size=1, reuse=entrypoint == 'reuse-pool', state=b'state', infrastructure_retries=1)
         try:
             future = pool.run('only once')
         finally:
@@ -4982,7 +4995,7 @@ def test_expired_acceptance_respects_a_confirmed_user_cancellation(entrypoint, s
     api_stub.routes['POST', f'{path}/renew'] = lambda _request: httpx.Response(409, json={'detail': 'Isolate is no longer renewable'})
     api_stub.routes['DELETE', path] = delete
     if entrypoint == 'reuse-pool':
-        pool = configured.get_pool(size=1, reuse=True, state=b'state', infrastructure_retries=1)
+        pool = configured.pool(size=1, reuse=True, state=b'state', infrastructure_retries=1)
         try:
             future = pool.run('work')
         finally:
@@ -5045,7 +5058,7 @@ def test_completed_command_preserves_its_prefix_even_if_retirement_may_have_canc
     api_stub.routes['DELETE', path] = delete
     def invoke():
         if entrypoint == 'reuse-pool':
-            pool = configured.get_pool(size=1, reuse=True, state=b'state', infrastructure_retries=1)
+            pool = configured.pool(size=1, reuse=True, state=b'state', infrastructure_retries=1)
             try:
                 future = pool.run(['first', 'next'])
             finally:
@@ -5107,7 +5120,7 @@ def test_late_pending_expiry_cannot_override_confirmed_host_loss(state, entrypoi
     api_stub.routes['POST', '/v1/commands/statuses'] = statuses
     api_stub.routes['POST', '/v1/commands/cancel'] = lambda _request: httpx.Response(503)
     if entrypoint == 'reuse-pool':
-        pool = configured.get_pool(size=1, reuse=True, state=b'state', infrastructure_retries=1)
+        pool = configured.pool(size=1, reuse=True, state=b'state', infrastructure_retries=1)
         try:
             future = pool.run('work')
         finally:
@@ -5333,7 +5346,7 @@ def test_exact_expiry_checks_the_complete_prefix_and_retirement_before_retry(ent
         if entrypoint == 'chain':
             return configured.chain(*commands, state=b'state', infrastructure_retries=1)[-1]
         if entrypoint.endswith('pool'):
-            pool = configured.get_pool(size=1, reuse=entrypoint == 'reuse-pool', state=b'state', infrastructure_retries=1)
+            pool = configured.pool(size=1, reuse=entrypoint == 'reuse-pool', state=b'state', infrastructure_retries=1)
             try:
                 future = pool.run(commands)
             finally:
@@ -5440,7 +5453,7 @@ def test_expiry_is_rechecked_between_steps_and_independent_pool_tasks(entrypoint
         assert submissions == ['first']
         assert observations == (['ready'] if confirmed else []) + (['failed'] if host_lost else ['ready', 'ready'])
     else:
-        pool = configured.get_pool(size=1, reuse=True, state=b'state', infrastructure_retries=1)
+        pool = configured.pool(size=1, reuse=True, state=b'state', infrastructure_retries=1)
         try:
             first = pool.run('first')
             pool.queue.join()
@@ -7724,7 +7737,7 @@ def test_command_http_failure_keeps_the_completed_prefix(response, expected, pro
         api_stub.routes['GET', f'/v1/commands/{second_id}'] = lambda _request: httpx.Response(200, json=status)
     diagnosed = proof not in (None, 'cleanup')
     if entrypoint == 'pool':
-        pool = configured.get_pool(size=1, reuse=False, state=b'state', infrastructure_retries=1)
+        pool = configured.pool(size=1, reuse=False, state=b'state', infrastructure_retries=1)
         try:
             future = pool.run(['first', second_command])
         finally:
@@ -7924,7 +7937,7 @@ def test_a_confirmed_terminal_outcome_keeps_a_healthy_isolate_in_the_pool(first_
     if first_result == 'above-client-limit':
         configured.settings.max_response_bytes = 1024
     api_stub.routes['POST', '/v1/commands/results'] = poll
-    pool = configured.get_pool(size=1, reuse=True, state=b'state', infrastructure_retries=1)
+    pool = configured.pool(size=1, reuse=True, state=b'state', infrastructure_retries=1)
     try:
         first = pool.run('work')
         second = pool.run('next task')
@@ -7970,7 +7983,7 @@ def test_reuse_pool_keeps_renewing_after_a_timed_out_cancellation_has_a_result(c
 
     api_stub.routes['POST', f'{path}/commands'] = submit
     api_stub.routes['POST', '/v1/commands/results'] = poll
-    pool = configured.get_pool(size=1, reuse=True, state=b'state', infrastructure_retries=1)
+    pool = configured.pool(size=1, reuse=True, state=b'state', infrastructure_retries=1)
     try:
         first = pool.run('first')
         second = pool.run('next task')
@@ -8029,7 +8042,7 @@ def test_cancellation_request_failure_is_scoped_to_the_accepted_command(entrypoi
     api_stub.routes['POST', '/v1/commands/cancel'] = cancel
     api_stub.routes['POST', '/v1/commands/results'] = result_for_command
     if entrypoint == 'reuse-pool':
-        pool = configured.get_pool(size=1, reuse=True, state=b'state', infrastructure_retries=1)
+        pool = configured.pool(size=1, reuse=True, state=b'state', infrastructure_retries=1)
         try:
             first = pool.run('first')
             second = pool.run('second')
@@ -8613,7 +8626,7 @@ def test_expiry_at_a_later_step_preserves_an_externally_cancelled_prefix(entrypo
             configured.chain(*commands, state=b'state', infrastructure_retries=1)
         failure = caught.value
     else:
-        pool = configured.get_pool(size=1, reuse=entrypoint == 'reuse-pool', state=b'state', infrastructure_retries=1)
+        pool = configured.pool(size=1, reuse=entrypoint == 'reuse-pool', state=b'state', infrastructure_retries=1)
         try:
             future = pool.run(commands)
         finally:
@@ -8694,7 +8707,7 @@ def test_host_loss_does_not_replay_the_successful_chain_prefix(entrypoint, polic
             configured.chain('first', 'next', exception=policy, state=b'state', infrastructure_retries=1)
         error = caught.value
     else:
-        pool = configured.get_pool(size=1, reuse=entrypoint == 'reuse-pool', state=b'state', infrastructure_retries=1)
+        pool = configured.pool(size=1, reuse=entrypoint == 'reuse-pool', state=b'state', infrastructure_retries=1)
         try:
             future = pool.run(['first', 'next'])
         finally:
@@ -9694,7 +9707,7 @@ def test_reuse_pool_replaces_an_unusable_isolate_for_the_next_task(renew_status,
     api_stub.routes['GET', first_path] = inspect
     api_stub.routes['DELETE', first_path] = lambda _request: httpx.Response(404 if replaced else 202)
     api_stub.routes['POST', '/v1/commands/results'] = poll
-    pool = configured.get_pool(size=1, reuse=True, state=b'state', infrastructure_retries=1)
+    pool = configured.pool(size=1, reuse=True, state=b'state', infrastructure_retries=1)
     try:
         first = pool.run('first')
         second = pool.run('next task')
@@ -9768,7 +9781,7 @@ def test_rejected_quota_does_not_permanently_poison_future_pool_tasks(
         SimpleNamespace(command_id=retry_id), stdout='second task',
     )
 
-    pool = configured.get_pool(size=1, reuse=reuse, state=b'state', infrastructure_retries=1)
+    pool = configured.pool(size=1, reuse=reuse, state=b'state', infrastructure_retries=1)
     try:
         first = pool.run('quota exceeded')
         second = pool.run('quota has cleared')
@@ -9824,7 +9837,7 @@ def test_overlapping_state_conflicts_keep_the_selected_failure_verifiable(config
     api_stub.routes['POST', f'{path}/commands'] = lambda _request: httpx.Response(409, json={'detail': 'Isolate is not ready'})
     api_stub.routes['GET', path] = inspect
     api_stub.routes['POST', f'{path}/renew'] = renew
-    pool = configured.get_pool(size=1, reuse=True, state=b'state', infrastructure_retries=1)
+    pool = configured.pool(size=1, reuse=True, state=b'state', infrastructure_retries=1)
     try:
         first = pool.run('first task')
         second = pool.run('next task')
@@ -10022,8 +10035,10 @@ def test_timed_out_renewal_needs_a_server_confirmed_expiry(renewal, configured, 
     path = f'/v1/isolates/{api_stub.isolate_id}'
     attempts = []
     deleted = threading.Event()
+    renewal_allowed = threading.Event()
 
     def renew(request):
+        assert renewal_allowed.wait(2)
         attempts.append(request)
         if len(attempts) == 1:
             raise httpx.ReadTimeout('The request timed out before the server finished the transaction.', request=request)
@@ -10047,6 +10062,7 @@ def test_timed_out_renewal_needs_a_server_confirmed_expiry(renewal, configured, 
         json=isolate_payload(api_stub, 'destroying' if deleted.is_set() else 'ready', expires_at=SUBSECOND_EXPIRY),
     )
     with configured.scope as isolate:
+        renewal_allowed.set()
         assert isolate._lease.stop.wait(2)
         expected = IsolateLeaseExpiredError if renewal == 'expired' else ServerUnavailableError
         with pytest.raises(expected) as caught:
@@ -10067,8 +10083,10 @@ def test_retried_renewal_rejection_can_confirm_expiry_of_a_newer_lease(confirmat
     headers = {'Date': 'Tue, 08 Dec 2026 12:00:40 GMT'}
     attempts = []
     probes = []
+    renewal_allowed = threading.Event()
 
     def renew(request):
+        assert renewal_allowed.wait(2)
         attempts.append(request)
         if len(attempts) == 1:
             raise httpx.ReadTimeout('The server renewed but the acknowledgement was lost.', request=request)
@@ -10089,6 +10107,7 @@ def test_retried_renewal_rejection_can_confirm_expiry_of_a_newer_lease(confirmat
     api_stub.routes['POST', f'{path}/renew'] = renew
     api_stub.routes['GET', path] = inspect
     with configured.scope as isolate:
+        renewal_allowed.set()
         assert isolate._lease.stop.wait(2)
         if confirmation == 'expired':
             with pytest.raises(IsolateLeaseExpiredError):
