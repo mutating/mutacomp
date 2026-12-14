@@ -44,6 +44,15 @@ def test_command_retry_keeps_one_idempotency_key(failure, configured, api_stub):
     assert requests[0].content == requests[1].content
 
 
+def test_retry_backoff_is_exponential_and_capped(api_stub, monkeypatch):
+    api_stub.routes['GET', '/v1/auth/check'] = lambda _request: httpx.Response(503)
+    delays = []
+    monkeypatch.setattr(api_module.time, 'sleep', delays.append)
+    with closing(api_module.API(Settings(retry_attempts=4, retry_backoff=0.1, request_timeout=0.25), 'valid-token')) as api, pytest.raises(ServerUnavailableError):
+        api.check()
+    assert delays == pytest.approx([0.1, 0.2, 0.25])
+
+
 def test_artifact_upload_is_not_replayed_after_uncertain_response(configured, api_stub):
     """The artifact API has no idempotency key; an uncertain upload is reported once."""
     calls = []
@@ -135,13 +144,35 @@ def test_stream_output_handles_closed_and_broken_streams(monkeypatch):
     streams_module._silence(Descriptor())
 
 
-def test_stream_silencing_replaces_a_broken_descriptor():
+def test_stream_write_silences_a_broken_pipe(monkeypatch):
+    calls = []
+    monkeypatch.setattr(streams_module, '_silence', calls.append)
+
+    class Broken:
+        def write(self, _text):
+            raise BrokenPipeError
+
+    assert not streams_module.write(Broken(), 'ignored')
+    assert len(calls) == 1
+
+
+def test_stream_silencing_replaces_a_broken_descriptor(monkeypatch):
     read_descriptor, write_descriptor = os.pipe()
     stream = os.fdopen(write_descriptor, 'w')
+    target = stream.fileno()
+    calls = []
+    original_dup2 = streams_module.os.dup2
+
+    def record_dup2(source, destination):
+        calls.append(destination)
+        original_dup2(source, destination)
+
+    monkeypatch.setattr(streams_module.os, 'dup2', record_dup2)
     try:
         streams_module._silence(stream)
     finally:
         stream.close()
+    assert calls == [target]
     assert os.read(read_descriptor, 1) == b''
     os.close(read_descriptor)
 

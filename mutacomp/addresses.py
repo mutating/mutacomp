@@ -34,6 +34,8 @@ RETRYABLE_STATUSES = frozenset((408, 425, 429))
 
 
 SKIP_BODY_EXTENSION = 'mutacomp_skip_body'
+DEFER_FINISH_EXTENSION = 'mutacomp_defer_address_finish'
+ADDRESS_FINISH_EXTENSION = 'mutacomp_address_finish'
 
 
 class _ResultStream(httpx.SyncByteStream):
@@ -41,12 +43,14 @@ class _ResultStream(httpx.SyncByteStream):
 
     def __init__(
         self, stream: httpx.SyncByteStream, finish: Callable[[bool], None],
-        *, unread_answered: Optional[bool] = False,
+        *, unread_answered: Optional[bool] = False, auto_finish: bool = True,
     ) -> None:
         self.stream = stream
         self.finish = finish
         self.unread_answered = unread_answered
+        self.auto_finish = auto_finish
         self.started = False
+        self.completed = False
         self.finished = False
 
     def _finish(self, answered: bool) -> None:
@@ -61,16 +65,24 @@ class _ResultStream(httpx.SyncByteStream):
         except BaseException:
             self._finish(False)
             raise
-        self._finish(True)
+        self.completed = True
 
     def close(self) -> None:
         try:
             self.stream.close()
         finally:
-            if self.started:
-                self._finish(False)  # Closing before EOF leaves a partial body.
-            elif self.unread_answered is not None:
-                self._finish(self.unread_answered)
+            if self.auto_finish:
+                if self.started:
+                    self._finish(self.completed)
+                elif self.unread_answered is not None:
+                    self._finish(self.unread_answered)
+
+
+def finish_address_response(response: httpx.Response, answered: bool) -> None:
+    extensions = cast(Dict[str, object], response.extensions)
+    callback = cast(Optional[Callable[[bool], None]], extensions.get(ADDRESS_FINISH_EXTENSION))
+    if callback is not None:
+        callback(answered)
 
 
 def system_resolver(host: str, port: int) -> List[AddressInfo]:
@@ -485,9 +497,12 @@ class AddressTransport(httpx.BaseTransport):
                     def finish_error(answered: bool, selected: AddressInfo = record) -> None:
                         self._finish(host, selected, answered, cache=False)
 
+                    defer = bool(extensions.get(DEFER_FINISH_EXTENSION))
                     response.stream = _ResultStream(
-                        cast(httpx.SyncByteStream, response.stream), finish_error, unread_answered=None,
+                        cast(httpx.SyncByteStream, response.stream), finish_error,
+                        unread_answered=None, auto_finish=not defer,
                     )
+                    cast(Dict[str, object], response.extensions)[ADDRESS_FINISH_EXTENSION] = finish_error
                     return response
                 if last_response is not None:
                     with suppress(Exception):
@@ -497,9 +512,12 @@ class AddressTransport(httpx.BaseTransport):
                 def finish(answered: bool, selected: AddressInfo = record) -> None:
                     self._finish(host, selected, answered, cache=True)
 
+                defer = bool(extensions.get(DEFER_FINISH_EXTENSION))
                 response.stream = _ResultStream(
-                    cast(httpx.SyncByteStream, response.stream), finish, unread_answered=skip_body,
+                    cast(httpx.SyncByteStream, response.stream), finish,
+                    unread_answered=skip_body, auto_finish=not defer,
                 )
+                cast(Dict[str, object], response.extensions)[ADDRESS_FINISH_EXTENSION] = finish
                 return response
             if last_response is not None:
                 return last_response

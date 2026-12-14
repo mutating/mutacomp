@@ -248,6 +248,26 @@ def test_init_reports_an_unusable_terminal_as_noninteractive(failure, monkeypatc
         MutacompManager().init()
 
 
+@pytest.mark.usefixtures('api_stub')
+def test_init_survives_a_broken_stdout(monkeypatch, clean_environment):
+    """Credential notices must not fail initialization when their terminal pipe closes."""
+    class Broken:
+        def write(self, _text):
+            raise BrokenPipeError
+
+        def fileno(self):
+            raise ValueError
+
+    monkeypatch.setattr(mutacomp.auth, 'sys', SimpleNamespace(
+        stdin=SimpleNamespace(isatty=lambda: True),
+        stderr=SimpleNamespace(isatty=lambda: True),
+        stdout=Broken(),
+    ))
+    monkeypatch.setattr(getpass, 'getpass', lambda _prompt: 'new-token')
+    MutacompManager().init()
+    assert clean_environment.writes[-1][2] == 'new-token'
+
+
 @pytest.mark.parametrize('failure', ['network', 'unavailable', 'malformed', 'wrong_scopes', 'deep_json', 'interrupted'])
 @pytest.mark.usefixtures('terminal')
 def test_init_does_not_save_or_thank_on_unconfirmed_validation(failure, api_stub, monkeypatch, clean_environment, capsys):

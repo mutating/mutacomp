@@ -8,6 +8,7 @@ import sys
 import sysconfig
 from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
+from pathlib import Path
 from tarfile import open as open_tar
 
 import pytest
@@ -197,6 +198,33 @@ def test_cli_status_subprocess(cli_environment, token, expected, word, entrypoin
     assert 'Server: connected, ready' in process.stdout.splitlines()
     if token:
         assert token not in process.stdout + process.stderr
+    if expected == 0:
+        assert (Path(cli_environment['HOME']) / '.cache' / 'mutacomp' / 'addresses.json').exists()
+
+
+def test_cli_help_survives_a_closed_output_pipe(cli_environment, tmp_path):
+    """A broken stdout pipe must not print shutdown noise or exit with status 120."""
+    signal = tmp_path / 'start'
+    code = (
+        "import sys, time\n"
+        "from pathlib import Path\n"
+        "while not Path(sys.argv[1]).exists(): time.sleep(0.01)\n"
+        "from mutacomp.cli import main\n"
+        "sys.exit(main(['--help']))\n"
+    )
+    process = subprocess.Popen(
+        [sys.executable, '-c', code, str(signal)], env=cli_environment,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    assert process.stdout is not None
+    process.stdout.close()
+    signal.write_text('go', encoding='utf-8')
+    assert process.stderr is not None
+    stderr = process.stderr.read()
+    assert process.wait(timeout=15) == 0, stderr
+    assert 'Exception ignored' not in stderr
+    assert 'BrokenPipeError' not in stderr
+    assert 'Traceback' not in stderr
 
 
 @pytest.mark.skipif(os.name == 'nt', reason='POSIX descriptor closing is required')

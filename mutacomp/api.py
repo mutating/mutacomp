@@ -23,11 +23,13 @@ from urllib.parse import urlsplit, urlunsplit
 import httpx
 
 from mutacomp.addresses import (
+    DEFER_FINISH_EXTENSION,
     SKIP_BODY_EXTENSION,
     AddressCache,
     Resolver,
     _default_cache,
     failover_transport,
+    finish_address_response,
     system_resolver,
 )
 from mutacomp.errors import (
@@ -286,8 +288,10 @@ class API:
         while True:
             # HTTPX serializes the body before the request can reach the transport.
             request = self._client.build_request(method, url, headers=headers, json=payload, content=content)
+            extensions = cast(Dict[str, object], request.extensions)
+            extensions[DEFER_FINISH_EXTENSION] = True
             if body == 'skip':
-                cast(Dict[str, object], request.extensions)[SKIP_BODY_EXTENSION] = True
+                extensions[SKIP_BODY_EXTENSION] = True
             sent_at = time.perf_counter()
             first_possible_send = earlier_send if earlier_send is not None else sent_at
             if on_possible_send is not None:
@@ -297,13 +301,15 @@ class API:
                     headers_at = time.perf_counter()
                     receipt = Reply(b'', dict(response.headers), sent_at, headers_at, headers_at, first_possible_send)
                     self._check_response(response, receipt, key, isolate_conflict_details)
-                    if body != 'skip':
-                        limit = self.settings.max_artifact_bytes if raw else self.settings.max_response_bytes
-                        try:
-                            return self._read_reply(response, receipt, limit, key)
-                        except (httpx.RequestError, ProtocolError, ServerUnavailableError):
-                            if body == 'required':
-                                raise
+                    if body == 'skip':
+                        finish_address_response(response, True)
+                        return receipt
+                    limit = self.settings.max_artifact_bytes if raw else self.settings.max_response_bytes
+                    try:
+                        return self._read_reply(response, receipt, limit, key)
+                    except (httpx.RequestError, ProtocolError, ServerUnavailableError):
+                        if body == 'required':
+                            raise
                     return receipt
             except (httpx.RequestError, ServerUnavailableError) as error:
                 if not isinstance(error, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)):
@@ -349,15 +355,20 @@ class API:
             raise error
 
     def _read_reply(self, response: httpx.Response, receipt: Reply, limit: int, key: Optional[str] = None) -> Reply:
-        data = bytearray()
-        for chunk in response.iter_bytes():
+        try:
+            data = bytearray()
+            for chunk in response.iter_bytes():
+                if time.perf_counter() - receipt.headers_at > self.settings.request_timeout:
+                    raise ServerUnavailableError('The API response exceeded its time budget.', idempotency_key=key)
+                data.extend(chunk)
+                if len(data) > limit:
+                    raise ProtocolError('The API response exceeds the configured size limit.')
             if time.perf_counter() - receipt.headers_at > self.settings.request_timeout:
                 raise ServerUnavailableError('The API response exceeded its time budget.', idempotency_key=key)
-            data.extend(chunk)
-            if len(data) > limit:
-                raise ProtocolError('The API response exceeds the configured size limit.')
-        if time.perf_counter() - receipt.headers_at > self.settings.request_timeout:
-            raise ServerUnavailableError('The API response exceeded its time budget.', idempotency_key=key)
+        except BaseException:
+            finish_address_response(response, False)
+            raise
+        finish_address_response(response, True)
         return replace(receipt, content=bytes(data), received_at=time.perf_counter())
 
     def _conflict_detail(self, response: httpx.Response, receipt: Reply, details: Tuple[str, ...]) -> Optional[str]:
