@@ -132,7 +132,8 @@ def api_stub(monkeypatch):
     original = httpx.Client
 
     def client(*args, **kwargs):
-        instance = original(*args, transport=httpx.MockTransport(handler), **kwargs)
+        kwargs['transport'] = httpx.MockTransport(handler)
+        instance = original(*args, **kwargs)
         state.clients.append(instance)
         return instance
 

@@ -214,6 +214,7 @@ Permission, network, HTTP, and malformed-data failures raise `MetadataError`, ra
 ### Retries and idempotency
 
 - Retryable connection failures and HTTP 408/425/429/5xx use bounded retries. Isolate creation, command submission, and snapshots retain the same idempotency key across transport retries. The client sends `retry_allowed=false` to the server when allocating an isolate. An uncertain API error exposes `idempotency_key` where available, and the operation may already have happened.
+- Every API hostname uses all addresses returned by DNS. If one address cannot accept a connection, the remaining addresses are tried within the connect budget. The address that accepted the last successful connection is cached in `~/.cache/mutacomp/addresses.json` and tried first on later calls, which keeps clients behind partial geoblocks working without waiting for an unavailable address every time.
 - An uncertain command submission or a malformed acceptance response disables further execution, snapshots, and metadata requests on that isolate. A known command ID is canceled on a best-effort basis; create a new isolate rather than continuing an uncertain sequence.
 - Artifact uploads are not retried after an uncertain response because the current API does not support upload idempotency. Unknown remote IDs cannot be cleaned up by the client; server retention/expiry applies. Known failed allocations are cleaned up on a best-effort basis, preserving the original error.
 

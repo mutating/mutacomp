@@ -22,6 +22,13 @@ from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
+from mutacomp.addresses import (
+    AddressCache,
+    Resolver,
+    _default_cache,
+    failover_transport,
+    system_resolver,
+)
 from mutacomp.errors import (
     APIError,
     InvalidTokenError,
@@ -251,13 +258,14 @@ class _IsolateStateConflictError(APIError):
 
 
 class API:
-    def __init__(self, settings: Settings, credential: str) -> None:
+    def __init__(self, settings: Settings, credential: str, *, resolver: Resolver = system_resolver, cache: Optional[AddressCache] = None) -> None:
         self.settings = settings
         self._credential = credential
         self.base_url = settings.api_url.rstrip('/')
         parsed = urlsplit(self.base_url)
         self.health_url = urlunsplit((parsed.scheme, parsed.netloc, '/health/ready', '', ''))
-        self._client = httpx.Client(timeout=float(settings.request_timeout), follow_redirects=False, trust_env=False)
+        transport = failover_transport(cache if cache is not None else _default_cache, resolver)
+        self._client = httpx.Client(timeout=float(settings.request_timeout), follow_redirects=False, trust_env=False, transport=transport)
 
     def close(self) -> None:
         self._client.close()
@@ -340,7 +348,7 @@ class API:
     def _read_reply(self, response: httpx.Response, receipt: Reply, limit: int, key: Optional[str] = None) -> Reply:
         data = bytearray()
         for chunk in response.iter_bytes():
-            if time.perf_counter() - receipt.sent_at > self.settings.request_timeout:
+            if time.perf_counter() - receipt.headers_at > self.settings.request_timeout:
                 raise ServerUnavailableError('The API response exceeded its time budget.', idempotency_key=key)
             data.extend(chunk)
             if len(data) > limit:
