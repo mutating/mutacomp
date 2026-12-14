@@ -18,6 +18,7 @@ from mutacomp.errors import (
     PermissionDeniedError,
 )
 from mutacomp.settings import Settings, environment_token
+from mutacomp.streams import write
 
 
 def validate_token(value: str) -> str:
@@ -60,9 +61,9 @@ class Credentials:
     def init(self) -> None:
         old, source = self.peek()
         if old is not None:
-            sys.stdout.write(f'A token already exists in {source}. Press Ctrl+C to keep it.\n')
+            write(sys.stdout, f'A token already exists in {source}. Press Ctrl+C to keep it.\n')
         if source == 'environment':
-            sys.stdout.write('MUTACOMP_TOKEN keeps priority; unset it to use the new keyring token.\n')
+            write(sys.stdout, 'MUTACOMP_TOKEN keeps priority; unset it to use the new keyring token.\n')
         if not _isatty(sys.stdin) or not _isatty(sys.stderr):
             raise NonInteractiveError('A terminal with hidden input is required for mutacomp init.')
         while True:
@@ -75,18 +76,18 @@ class Credentials:
             except (EOFError, KeyboardInterrupt):
                 raise AuthenticationCancelledError('Initialization cancelled; the saved token was not changed.') from None
             if not candidate.strip():
-                sys.stdout.write('Token is empty. Please try again.\n')
+                write(sys.stdout, 'Token is empty. Please try again.\n')
                 continue
             try:
                 validate_token(candidate)
                 with closing(API(self.settings, candidate)) as api:
                     api.check()
             except (InvalidTokenError, PermissionDeniedError):
-                sys.stdout.write('Token rejected or missing required permissions. Please try again.\n')
+                write(sys.stdout, 'Token rejected or missing required permissions. Please try again.\n')
                 continue
             try:
                 keyring.set_password(self.service, 'MUTACOMP_TOKEN', candidate)
             except Exception:  # noqa: BLE001 - preserve the old secret on backend failures.
                 raise KeyringError('Could not save MUTACOMP_TOKEN to keyring.') from None
-            sys.stdout.write('Thank you. The token was saved to keyring.\n')
+            write(sys.stdout, 'Thank you. The token was saved to keyring.\n')
             return

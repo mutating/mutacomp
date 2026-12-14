@@ -12,6 +12,7 @@ import time
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Dict, List, Tuple
 
 import httpcore
@@ -129,12 +130,18 @@ class LocalDNS:
 class AuthServer:
     def __init__(self) -> None:
         class Handler(BaseHTTPRequestHandler):
-            def do_GET(self) -> None:
+            def _respond(self) -> None:
                 body = AUTH_RESPONSE if self.path == '/v1/auth/check' else b'{}'
                 self.send_response(200)
                 self.send_header('Content-Length', str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
+
+            def do_GET(self) -> None:
+                self._respond()
+
+            def do_DELETE(self) -> None:
+                self._respond()
 
             def log_message(self, *_args: object) -> None:
                 pass
@@ -278,6 +285,16 @@ def records(*ports: int) -> List[addresses_module.AddressInfo]:
     ]
 
 
+def test_api_skip_body_response_caches_the_answer(tmp_path, auth_server):
+    path = tmp_path / 'addresses.json'
+    cache = AddressCache(path)
+    with closing(API(settings(auth_server.port), 'valid-token', resolver=lambda _host, _port: records(auth_server.port), cache=cache)) as api:
+        reply = api.request('DELETE', 'isolates/example', body='skip')
+        assert reply.content == b''
+        assert cache.preferred(TEST_HOST) == ALIVE_ADDRESS
+    assert AddressCache(path).preferred(TEST_HOST) == ALIVE_ADDRESS
+
+
 def test_api_uses_the_module_default_cache(tmp_path, dns, auth_server, monkeypatch):
     path = tmp_path / 'default-addresses.json'
     monkeypatch.setattr(api_module, '_default_cache', AddressCache(path))
@@ -399,15 +416,28 @@ def test_address_cache_keeps_file_entries_when_reads_fail(tmp_path, monkeypatch)
     assert cache.preferred(TEST_HOST) == ALIVE_ADDRESS
 
 
-def test_address_cache_clears_stale_memory_for_missing_or_malformed_files(tmp_path):
+def test_address_cache_clears_stale_memory_for_a_missing_file(tmp_path):
     path = tmp_path / 'addresses.json'
     cache = AddressCache(path)
     cache.remember(TEST_HOST, ALIVE_ADDRESS)
     assert cache.preferred(TEST_HOST) == ALIVE_ADDRESS
     path.unlink()
     assert cache.preferred(TEST_HOST) is None
+
+
+@pytest.mark.parametrize('payload', [
+    '{', b'\xff\xfe', '[]', json.dumps({TEST_HOST: 1, 'other': ALIVE_ADDRESS}),
+    '[' * 10000 + ']' * 10000,
+])
+def test_address_cache_clears_stale_memory_for_malformed_files(payload, tmp_path):
+    path = tmp_path / 'addresses.json'
+    cache = AddressCache(path)
     cache.remember(TEST_HOST, ALIVE_ADDRESS)
-    path.write_text('{', encoding='utf-8')
+    assert cache.preferred(TEST_HOST) == ALIVE_ADDRESS
+    if isinstance(payload, bytes):
+        path.write_bytes(payload)
+    else:
+        path.write_text(payload, encoding='utf-8')
     assert cache.preferred(TEST_HOST) is None
 
 
@@ -507,6 +537,8 @@ def test_address_cache_ignores_a_lock_that_disappears_before_inspection(tmp_path
     path = tmp_path / 'addresses.json'
     lock = path.with_name(path.name + '.lock')
     lock.write_text('stale', encoding='utf-8')
+    old = time.time() - 10
+    os.utime(lock, (old, old))
     original_open = os.open
 
     def unavailable(name, *args, **kwargs):
@@ -528,22 +560,60 @@ def test_address_cache_survives_an_uninspectable_lock_descriptor(tmp_path):
     assert lock.exists()
 
 
-def test_address_cache_does_not_remove_a_new_lock_owner(tmp_path):
+def test_address_cache_does_not_remove_a_new_lock_owner(tmp_path, monkeypatch):
     path = tmp_path / 'addresses.json'
     lock = path.with_name(path.name + '.lock')
-    descriptor = os.open(str(lock), os.O_CREAT | os.O_RDWR, 0o600)
-    lock.unlink()
     lock.write_text('new owner', encoding='utf-8')
+    descriptor = os.open(str(lock), os.O_RDWR)
+    original_stat = Path.stat
+
+    def other_stat(self, *args, **kwargs):
+        result = original_stat(self, *args, **kwargs)
+        if self == lock:
+            return SimpleNamespace(st_dev=result.st_dev, st_ino=result.st_ino + 1, st_mtime=result.st_mtime)
+        return result
+
+    monkeypatch.setattr(Path, 'stat', other_stat)
     AddressCache(path)._release_lock(descriptor, lock)
+    monkeypatch.setattr(Path, 'stat', original_stat)
+    assert lock.exists()
+
+
+def test_address_cache_survives_a_missing_lock_path_on_release(tmp_path, monkeypatch):
+    path = tmp_path / 'addresses.json'
+    lock = path.with_name(path.name + '.lock')
+    lock.write_text('lock', encoding='utf-8')
+    descriptor = os.open(str(lock), os.O_RDWR)
+    original_stat = Path.stat
+
+    def missing_stat(self, *args, **kwargs):
+        if self == lock:
+            raise FileNotFoundError
+        return original_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'stat', missing_stat)
+    AddressCache(path)._release_lock(descriptor, lock)
+    monkeypatch.setattr(Path, 'stat', original_stat)
     assert lock.exists()
 
 
 def test_address_cache_survives_a_lock_close_error(tmp_path, monkeypatch):
     path = tmp_path / 'addresses.json'
     lock = path.with_name(path.name + '.lock')
-    descriptor = os.open(str(lock), os.O_CREAT | os.O_RDWR, 0o600)
-    monkeypatch.setattr(addresses_module.os, 'close', lambda _descriptor: (_ for _ in ()).throw(OSError('close failed')))
+    lock.write_text('lock', encoding='utf-8')
+    descriptor = os.open(str(lock), os.O_RDWR)
+    original_close = os.close
+    closed = []
+
+    def failing_close(value):
+        original_close(value)
+        closed.append(value)
+        raise OSError('close failed')
+
+    monkeypatch.setattr(addresses_module.os, 'close', failing_close)
     AddressCache(path)._release_lock(descriptor, lock)
+    monkeypatch.setattr(addresses_module.os, 'close', original_close)
+    assert closed == [descriptor]
     assert not lock.exists()
 
 
@@ -554,17 +624,77 @@ def test_address_cache_does_not_break_a_replaced_stale_lock(tmp_path, monkeypatc
     old = time.time() - 10
     os.utime(lock, (old, old))
     original_stat = Path.stat
+    calls = []
 
     def replaced_stat(self, *args, **kwargs):
+        result = original_stat(self, *args, **kwargs)
         if self == lock:
-            lock.unlink()
-            lock.write_text('new', encoding='utf-8')
-        return original_stat(self, *args, **kwargs)
+            calls.append(result)
+            if len(calls) >= 2:
+                return SimpleNamespace(st_dev=result.st_dev, st_ino=result.st_ino + 1, st_mtime=result.st_mtime)
+        return result
 
     monkeypatch.setattr(Path, 'stat', replaced_stat)
     ticks = iter((0.0, 2.0))
     monkeypatch.setattr(addresses_module.time, 'monotonic', lambda: next(ticks, 2.0))
     AddressCache(path).remember(TEST_HOST, ALIVE_ADDRESS)
+    monkeypatch.setattr(Path, 'stat', original_stat)
+    assert lock.exists()
+
+
+def test_address_cache_ignores_stale_lock_inspection_errors(tmp_path, monkeypatch):
+    path = tmp_path / 'addresses.json'
+    lock = path.with_name(path.name + '.lock')
+    lock.write_text('stale', encoding='utf-8')
+    old = time.time() - 10
+    os.utime(lock, (old, old))
+    cache = AddressCache(path)
+    original_fstat = os.fstat
+
+    monkeypatch.setattr(addresses_module.os, 'fstat', lambda _descriptor: (_ for _ in ()).throw(OSError('fstat failed')))
+    assert not cache._remove_stale_lock(lock)
+    monkeypatch.setattr(addresses_module.os, 'fstat', original_fstat)
+
+    def different_stat(descriptor):
+        result = original_fstat(descriptor)
+        return SimpleNamespace(st_dev=result.st_dev, st_ino=result.st_ino + 1, st_mtime=result.st_mtime)
+
+    monkeypatch.setattr(addresses_module.os, 'fstat', different_stat)
+    assert not cache._remove_stale_lock(lock)
+    monkeypatch.setattr(addresses_module.os, 'fstat', original_fstat)
+
+    original_stat = Path.stat
+    calls = []
+
+    def failing_latest_stat(self, *args, **kwargs):
+        result = original_stat(self, *args, **kwargs)
+        if self == lock:
+            calls.append(1)
+            if len(calls) >= 2:
+                raise OSError('stat failed')
+        return result
+
+    monkeypatch.setattr(Path, 'stat', failing_latest_stat)
+    assert not cache._remove_stale_lock(lock)
+    monkeypatch.setattr(Path, 'stat', original_stat)
+    assert lock.exists()
+
+
+def test_address_cache_does_not_break_a_lock_refreshed_during_inspection(tmp_path, monkeypatch):
+    path = tmp_path / 'addresses.json'
+    lock = path.with_name(path.name + '.lock')
+    lock.write_text('stale', encoding='utf-8')
+    old = time.time() - 10
+    os.utime(lock, (old, old))
+    original_fstat = os.fstat
+
+    def fresh_fstat(descriptor):
+        result = original_fstat(descriptor)
+        return SimpleNamespace(st_dev=result.st_dev, st_ino=result.st_ino, st_mtime=time.time())
+
+    monkeypatch.setattr(addresses_module.os, 'fstat', fresh_fstat)
+    assert not AddressCache(path)._remove_stale_lock(lock)
+    monkeypatch.setattr(addresses_module.os, 'fstat', original_fstat)
     assert lock.exists()
 
 
@@ -574,8 +704,11 @@ def test_address_cache_replaces_its_process_after_a_fork(monkeypatch):
     original_pid = os.getpid()
     monkeypatch.setattr(addresses_module.os, 'getpid', lambda: original_pid + 1)
     assert cache.preferred(TEST_HOST) is None
-    assert cache._lock.acquire(blocking=False)
-    cache._lock.release()
+    lock = cache._lock
+    assert cache.preferred(TEST_HOST) is None
+    assert cache._lock is lock
+    assert lock.acquire(blocking=False)
+    lock.release()
 
 
 def test_transport_replaces_its_process_after_a_fork(tmp_path, monkeypatch):
@@ -584,12 +717,16 @@ def test_transport_replaces_its_process_after_a_fork(tmp_path, monkeypatch):
     transport._transports['old'] = FakeTransport(None, [], 'old')
     transport._failed.add((TEST_HOST, 'old'))
     transport._resolved[(TEST_HOST, 80)] = records(80)
+    transport._resolved[('stale.example', 80)] = records(81)
     original_pid = os.getpid()
     monkeypatch.setattr(addresses_module.os, 'getpid', lambda: original_pid + 1)
     assert [record[4][0] for record in transport._ordered(TEST_HOST, 80)] == [ALIVE_ADDRESS]
     assert transport._transports == {}
     assert transport._failed == set()
-    assert transport._resolved
+    assert ('stale.example', 80) not in transport._resolved
+    lock = transport._lock
+    assert [record[4][0] for record in transport._ordered(TEST_HOST, 80)] == [ALIVE_ADDRESS]
+    assert transport._lock is lock
     assert transport._lock.acquire(blocking=False)
     transport._lock.release()
     transport.close()
@@ -641,37 +778,52 @@ def test_address_cache_serializes_concurrent_processes(tmp_path):
     path = tmp_path / 'addresses.json'
     start = tmp_path / 'start'
     release = tmp_path / 'release'
+    started = [tmp_path / 'started-one', tmp_path / 'started-two']
     ready = [tmp_path / 'ready-one', tmp_path / 'ready-two']
+    contended = [tmp_path / 'contended-one', tmp_path / 'contended-two']
     code = (
         "import sys, time\n"
         "from pathlib import Path\n"
         "from mutacomp.addresses import AddressCache\n"
-        "while not Path(sys.argv[2]).exists(): time.sleep(0.01)\n"
-        "original = AddressCache._save\n"
+        "original_save = AddressCache._save\n"
+        "original_remove = AddressCache._remove_stale_lock\n"
         "def slow(self, path, values):\n"
         "    Path(sys.argv[4]).write_text('ready')\n"
         "    while not Path(sys.argv[3]).exists(): time.sleep(0.01)\n"
-        "    return original(self, path, values)\n"
+        "    return original_save(self, path, values)\n"
+        "def contended(self, lock_path):\n"
+        "    Path(sys.argv[5]).write_text('contended')\n"
+        "    return original_remove(self, lock_path)\n"
         "AddressCache._save = slow\n"
-        "AddressCache(Path(sys.argv[1])).remember(sys.argv[5], sys.argv[6])\n"
+        "AddressCache._remove_stale_lock = contended\n"
+        "Path(sys.argv[6]).write_text('started')\n"
+        "while not Path(sys.argv[2]).exists(): time.sleep(0.01)\n"
+        "AddressCache(Path(sys.argv[1])).remember(sys.argv[7], sys.argv[8])\n"
     )
     root = Path(__file__).resolve().parents[2]
     processes = [
         subprocess.Popen(
-            [sys.executable, '-c', code, str(path), str(start), str(release), str(ready_path), host, address],
+            [
+                sys.executable, '-c', code, str(path), str(start), str(release),
+                str(ready_path), str(contended_path), str(started_path), host, address,
+            ],
             env={**os.environ, 'PYTHONPATH': str(root)},
         )
-        for ready_path, host, address in zip(
-            ready, ('one.example', 'two.example'), ('192.0.2.1', '192.0.2.2'),
+        for started_path, ready_path, contended_path, host, address in zip(
+            started, ready, contended, ('one.example', 'two.example'), ('192.0.2.1', '192.0.2.2'),
         )
     ]
     try:
+        deadline = time.perf_counter() + 10
+        while not all(item.exists() for item in started) and time.perf_counter() < deadline:
+            time.sleep(0.01)
+        assert all(item.exists() for item in started)
         start.write_text('go', encoding='utf-8')
         deadline = time.perf_counter() + 5
-        while not any(item.exists() for item in ready) and time.perf_counter() < deadline:
+        while (not any(item.exists() for item in ready) or not any(item.exists() for item in contended)) and time.perf_counter() < deadline:
             time.sleep(0.01)
         assert any(item.exists() for item in ready)
-        time.sleep(0.2)
+        assert any(item.exists() for item in contended)
         assert sum(item.exists() for item in ready) == 1
     finally:
         release.write_text('go', encoding='utf-8')
@@ -681,6 +833,7 @@ def test_address_cache_serializes_concurrent_processes(tmp_path):
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait()
+    assert [process.returncode for process in processes] == [0, 0]
     content = json.loads(path.read_text(encoding='utf-8'))
     assert content == {'one.example': '192.0.2.1', 'two.example': '192.0.2.2'}
 
@@ -1074,8 +1227,7 @@ def test_transport_replays_a_safe_request_body_after_a_retryable_response(tmp_pa
     transport.close()
 
 
-@pytest.mark.parametrize('status', [200, 201, 202, 204, 299])
-def test_transport_uses_the_cached_address_first_and_caches_only_answers(status, tmp_path, monkeypatch):
+def test_transport_uses_the_cached_address_first(tmp_path, monkeypatch):
     cache = AddressCache(tmp_path / 'addresses.json')
     cache.remember(TEST_HOST, '192.0.2.2')
     transport = AddressTransport(cache, lambda _host, _port: [
@@ -1085,12 +1237,31 @@ def test_transport_uses_the_cached_address_first_and_caches_only_answers(status,
     attempts: List[str] = []
     monkeypatch.setattr(transport, '_transport', fake_transport({
         '192.0.2.1': FakeTransport(httpx.ConnectError('refused'), attempts, '192.0.2.1'),
-        '192.0.2.2': FakeTransport(None, attempts, '192.0.2.2', status=status),
+        '192.0.2.2': FakeTransport(None, attempts, '192.0.2.2'),
     }))
     response = transport.handle_request(httpx.Request('GET', 'http://api.mutacomp.test/v1'))
     assert response.read() == b'{}'
     assert attempts == ['192.0.2.2']
     assert cache.preferred(TEST_HOST) == '192.0.2.2'
+    transport.close()
+
+
+@pytest.mark.parametrize('status', [200, 201, 202, 204, 299])
+def test_transport_caches_every_2xx_status(status, tmp_path, monkeypatch):
+    cache = AddressCache(tmp_path / 'addresses.json')
+    transport = AddressTransport(cache, lambda _host, _port: [
+        (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, TEST_HOST, ('192.0.2.1', 80)),
+        (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, TEST_HOST, ('192.0.2.2', 80)),
+    ])
+    attempts: List[str] = []
+    monkeypatch.setattr(transport, '_transport', fake_transport({
+        '192.0.2.1': FakeTransport(None, attempts, '192.0.2.1', status=status),
+        '192.0.2.2': FakeTransport(None, attempts, '192.0.2.2'),
+    }))
+    response = transport.handle_request(httpx.Request('GET', 'http://api.mutacomp.test/v1'))
+    response.read()
+    assert attempts == ['192.0.2.1']
+    assert cache.preferred(TEST_HOST) == '192.0.2.1'
     transport.close()
 
 

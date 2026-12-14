@@ -1,5 +1,6 @@
 """The installed plugin crosses a real HTTP boundary for commands and benchmarks."""
 
+import os
 import shlex
 import shutil
 import subprocess
@@ -196,6 +197,23 @@ def test_cli_status_subprocess(cli_environment, token, expected, word, entrypoin
     assert 'Server: connected, ready' in process.stdout.splitlines()
     if token:
         assert token not in process.stdout + process.stderr
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX descriptor closing is required')
+def test_cli_status_survives_a_closed_stdout(cli_environment):
+    """A detached standard output must not turn diagnostics into a traceback."""
+    cli_environment['MUTACOMP_TOKEN'] = 'valid-token'
+
+    def close_stdout():
+        os.close(1)
+
+    process = subprocess.run(
+        [sys.executable, '-m', 'mutacomp', 'status'], env=cli_environment,
+        stdout=None, stderr=subprocess.PIPE, timeout=15, check=False, preexec_fn=close_stdout,
+    )
+    assert process.returncode == 1, process.stderr
+    assert b'Traceback' not in process.stderr
+    assert b'Exception ignored' not in process.stderr
 
 
 def test_cli_init_rejects_piped_secret(cli_environment):

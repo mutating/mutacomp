@@ -150,7 +150,13 @@ class AddressCache:
                     self._preferred = self._merge(current)
             return self._preferred.get(host)
 
-    def _remove_stale_lock(self, lock_path: Path) -> bool:
+    def _remove_stale_lock(self, lock_path: Path) -> bool:  # noqa: PLR0911
+        try:
+            current = lock_path.stat()
+        except OSError:
+            return False
+        if time.time() - current.st_mtime <= 5.0:
+            return False
         try:
             descriptor = os.open(str(lock_path), os.O_RDONLY)
         except OSError:
@@ -159,16 +165,22 @@ class AddressCache:
             observed = os.fstat(descriptor)
             if time.time() - observed.st_mtime <= 5.0:
                 return False
-            current = lock_path.stat()
-            if (current.st_dev, current.st_ino) != (observed.st_dev, observed.st_ino):
-                return False
-            lock_path.unlink()
-            return True
+            same = (current.st_dev, current.st_ino) == (observed.st_dev, observed.st_ino)
         except OSError:
             return False
         finally:
             with suppress(OSError):
                 os.close(descriptor)
+        if not same:
+            return False
+        try:
+            latest = lock_path.stat()
+            if (latest.st_dev, latest.st_ino) != (observed.st_dev, observed.st_ino):
+                return False
+            lock_path.unlink()
+            return True
+        except OSError:
+            return False
 
     def _acquire_lock(self, path: Path) -> Tuple[Optional[int], Path]:
         lock_path = path.with_name(path.name + '.lock')
@@ -186,18 +198,20 @@ class AddressCache:
                 return None, lock_path
 
     def _release_lock(self, descriptor: int, lock_path: Path) -> None:
-        same = False
         try:
-            try:
-                observed = os.fstat(descriptor)
-                current = lock_path.stat()
-                same = (current.st_dev, current.st_ino) == (observed.st_dev, observed.st_ino)
-            except OSError:
-                same = False
+            observed = os.fstat(descriptor)
+        except OSError:
+            observed = None
         finally:
             with suppress(OSError):
                 os.close(descriptor)
-        if same:
+        if observed is None:
+            return
+        try:
+            current = lock_path.stat()
+        except OSError:
+            return
+        if (current.st_dev, current.st_ino) == (observed.st_dev, observed.st_ino):
             with suppress(OSError):
                 lock_path.unlink()
 

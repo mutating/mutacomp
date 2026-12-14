@@ -1,7 +1,10 @@
 """Transport uncertainty and public CLI behavior are testable independently."""
 
 import hashlib
+import io
 import json
+import os
+import sys
 import time
 from contextlib import closing
 from types import SimpleNamespace
@@ -9,6 +12,8 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
+import mutacomp.cli as cli_module
+import mutacomp.streams as streams_module
 from mutacomp import MutacompManager, Settings, api as api_module
 from mutacomp.cli import main
 from mutacomp.errors import (
@@ -82,6 +87,113 @@ def test_upload_response_is_bounded_and_validated(mode, configured, api_stub, by
     assert not any(request.url.path == '/v1/isolates' for request in api_stub.requests)
     deleted = [request.url.path for request in api_stub.requests if request.method == 'DELETE']
     assert deleted == (['/v1/artifacts/' + api_stub.artifact_id] if mode == 'bad_checksum' else [])
+
+
+def test_stream_output_handles_closed_and_broken_streams(monkeypatch):
+    """Terminal failures must never escape as tracebacks or shutdown noise."""
+    target = io.StringIO()
+    assert streams_module.write(target, 'hello')
+    assert target.getvalue() == 'hello'
+
+    written = []
+    assert streams_module.write(SimpleNamespace(write=written.append), 'without flush')
+    assert written == ['without flush']
+    assert not streams_module.write(None, 'ignored')
+    assert not streams_module.write(SimpleNamespace(), 'ignored')
+
+    class BrokenPipe:
+        def write(self, _text):
+            raise BrokenPipeError
+
+        def fileno(self):
+            raise ValueError
+
+    class BrokenFlush:
+        def write(self, _text):
+            pass
+
+        def flush(self):
+            raise OSError('flush failed')
+
+        def fileno(self):
+            raise AttributeError
+
+    assert not streams_module.write(BrokenPipe(), 'ignored')
+    assert not streams_module.write(BrokenFlush(), 'ignored')
+
+    class Unavailable:
+        def fileno(self):
+            raise OSError('no descriptor')
+
+    streams_module._silence(Unavailable())
+
+    class Descriptor:
+        def fileno(self):
+            return 1
+
+    monkeypatch.setattr(streams_module.os, 'open', lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError('unavailable')))
+    streams_module._silence(Descriptor())
+
+
+def test_stream_silencing_replaces_a_broken_descriptor():
+    read_descriptor, write_descriptor = os.pipe()
+    stream = os.fdopen(write_descriptor, 'w')
+    try:
+        streams_module._silence(stream)
+    finally:
+        stream.close()
+    assert os.read(read_descriptor, 1) == b''
+    os.close(read_descriptor)
+
+
+def test_cli_status_handles_an_unavailable_stdout(monkeypatch):
+    monkeypatch.setattr(MutacompManager, 'status', lambda _self: Status(True, True, True, True, 'environment'))
+    monkeypatch.setattr(cli_module, 'sys', SimpleNamespace(stdin=sys.stdin, stdout=None, stderr=SimpleNamespace(write=lambda _text: None)))
+    assert main(['status']) == 1
+
+
+def test_cli_help_falls_back_to_stderr_without_stdout(monkeypatch):
+    output = []
+    monkeypatch.setattr(cli_module, 'sys', SimpleNamespace(stdout=None, stderr=SimpleNamespace(write=output.append, flush=lambda: None)))
+    parser = cli_module._Parser()
+    parser._print_message('usage: mutacomp\n')
+    parser._print_message(None)
+    assert ''.join(output) == 'usage: mutacomp\n'
+
+
+def test_cli_help_survives_a_broken_stdout(monkeypatch):
+    class Broken:
+        def write(self, _text):
+            raise BrokenPipeError
+
+        def fileno(self):
+            raise ValueError
+
+    errors = []
+    monkeypatch.setattr(cli_module, 'sys', SimpleNamespace(
+        stdin=sys.stdin, stdout=Broken(), stderr=SimpleNamespace(write=errors.append, flush=lambda: None),
+    ))
+    with pytest.raises(SystemExit) as caught:
+        main(['--help'])
+    assert caught.value.code == 0
+
+
+def test_cli_cancellation_survives_a_broken_stderr(monkeypatch):
+    def abort(_self):
+        raise AuthenticationCancelledError('cancelled')
+
+    class Broken:
+        def write(self, _text):
+            raise BrokenPipeError
+
+        def fileno(self):
+            raise ValueError
+
+    monkeypatch.setattr(MutacompManager, 'init', abort)
+    monkeypatch.setattr(cli_module, 'sys', SimpleNamespace(
+        stdin=sys.stdin, stdout=SimpleNamespace(write=lambda _text: None), stderr=Broken(),
+    ))
+    assert main(['init']) == 130
 
 
 @pytest.mark.parametrize('command', ['init', 'status'])
