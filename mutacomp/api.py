@@ -23,6 +23,7 @@ from urllib.parse import urlsplit, urlunsplit
 import httpx
 
 from mutacomp.addresses import (
+    SKIP_BODY_EXTENSION,
     AddressCache,
     Resolver,
     _default_cache,
@@ -270,7 +271,7 @@ class API:
     def close(self) -> None:
         self._client.close()
 
-    def request(self, method: str, path: str, *, payload: Optional[Dict[str, object]] = None, content: Optional[bytes] = None, key: Optional[str] = None, attempts: Optional[int] = None, raw: bool = False, authenticated: bool = True, isolate_conflict_details: Tuple[str, ...] = (), body: Literal['required', 'optional', 'skip'] = 'required', on_possible_send: Optional[Callable[[Optional[float]], None]] = None) -> Reply:  # noqa: PLR0913
+    def request(self, method: str, path: str, *, payload: Optional[Dict[str, object]] = None, content: Optional[bytes] = None, key: Optional[str] = None, attempts: Optional[int] = None, raw: bool = False, authenticated: bool = True, isolate_conflict_details: Tuple[str, ...] = (), body: Literal['required', 'optional', 'skip'] = 'required', on_possible_send: Optional[Callable[[Optional[float]], None]] = None) -> Reply:  # noqa: PLR0913, PLR0915
         url = self.base_url + '/' + path if authenticated else self.health_url
         headers = {'Authorization': 'Bearer ' + self._credential} if authenticated else {}
         if key is not None:
@@ -285,6 +286,8 @@ class API:
         while True:
             # HTTPX serializes the body before the request can reach the transport.
             request = self._client.build_request(method, url, headers=headers, json=payload, content=content)
+            if body == 'skip':
+                cast(Dict[str, object], request.extensions)[SKIP_BODY_EXTENSION] = True
             sent_at = time.perf_counter()
             first_possible_send = earlier_send if earlier_send is not None else sent_at
             if on_possible_send is not None:

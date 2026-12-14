@@ -26,6 +26,13 @@ def validate_token(value: str) -> str:
     return value
 
 
+def _isatty(stream: object) -> bool:
+    try:
+        return bool(cast(bool, getattr(stream, 'isatty')()))  # noqa: B009
+    except (AttributeError, OSError, TypeError, ValueError):
+        return False
+
+
 class Credentials:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
@@ -56,7 +63,7 @@ class Credentials:
             sys.stdout.write(f'A token already exists in {source}. Press Ctrl+C to keep it.\n')
         if source == 'environment':
             sys.stdout.write('MUTACOMP_TOKEN keeps priority; unset it to use the new keyring token.\n')
-        if not cast(bool, sys.stdin.isatty()) or not cast(bool, sys.stderr.isatty()):
+        if not _isatty(sys.stdin) or not _isatty(sys.stderr):
             raise NonInteractiveError('A terminal with hidden input is required for mutacomp init.')
         while True:
             try:

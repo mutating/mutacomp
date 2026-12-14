@@ -33,12 +33,19 @@ UNSENT_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
 RETRYABLE_STATUSES = frozenset((408, 425, 429))
 
 
-class _ResultStream(httpx.SyncByteStream):
-    """Mark an address only after the response body is completely available."""
+SKIP_BODY_EXTENSION = 'mutacomp_skip_body'
 
-    def __init__(self, stream: httpx.SyncByteStream, finish: Callable[[bool], None]) -> None:
+
+class _ResultStream(httpx.SyncByteStream):
+    """Mark an address after its response body succeeds or fails."""
+
+    def __init__(
+        self, stream: httpx.SyncByteStream, finish: Callable[[bool], None],
+        *, unread_answered: Optional[bool] = False,
+    ) -> None:
         self.stream = stream
         self.finish = finish
+        self.unread_answered = unread_answered
         self.started = False
         self.finished = False
 
@@ -60,7 +67,10 @@ class _ResultStream(httpx.SyncByteStream):
         try:
             self.stream.close()
         finally:
-            self._finish(not self.started)
+            if self.started:
+                self._finish(False)  # Closing before EOF leaves a partial body.
+            elif self.unread_answered is not None:
+                self._finish(self.unread_answered)
 
 
 def system_resolver(host: str, port: int) -> List[AddressInfo]:
@@ -75,14 +85,28 @@ def default_cache_path() -> Optional[Path]:
     return path if path.is_absolute() else None
 
 
+_UNKNOWN = object()
+DirtyEntry = Tuple[object, str]
+
+
 class AddressCache:
     """Persist the last address that answered an HTTP request for each hostname."""
 
     def __init__(self, path: Optional[Path] = None) -> None:
         self.path = path
         self._preferred: Dict[str, str] = {}
-        self._dirty: Dict[str, str] = {}
+        self._disk: Dict[str, str] = {}
+        self._dirty: Dict[str, DirtyEntry] = {}
+        self._loaded = False
         self._lock = threading.Lock()
+        self._pid = os.getpid()
+
+    def _ensure_process(self) -> None:
+        pid = os.getpid()
+        if pid != self._pid:
+            # A forked child cannot safely reuse a mutex locked by another thread.
+            self._pid = pid
+            self._lock = threading.Lock()
 
     def _read(self, path: Path) -> Tuple[bool, Dict[str, str]]:
         try:
@@ -104,29 +128,57 @@ class AddressCache:
             if isinstance(key, str) and isinstance(value, str)
         }
 
+    def _merge(self, current: Dict[str, str]) -> Dict[str, str]:
+        merged = dict(current)
+        for host, (base, value) in list(self._dirty.items()):
+            if base is _UNKNOWN or current.get(host) == base:
+                merged[host] = value
+            else:
+                # Another process changed this host after our failed save.
+                del self._dirty[host]
+        return merged
+
     def preferred(self, host: str) -> Optional[str]:
+        self._ensure_process()
         with self._lock:
             path = self.path
             if path is not None:
                 readable, current = self._read(path)
                 if readable:
-                    current.update(self._dirty)
-                    self._preferred = current
+                    self._disk = dict(current)
+                    self._loaded = True
+                    self._preferred = self._merge(current)
             return self._preferred.get(host)
+
+    def _remove_stale_lock(self, lock_path: Path) -> bool:
+        try:
+            descriptor = os.open(str(lock_path), os.O_RDONLY)
+        except OSError:
+            return False
+        try:
+            observed = os.fstat(descriptor)
+            if time.time() - observed.st_mtime <= 5.0:
+                return False
+            current = lock_path.stat()
+            if (current.st_dev, current.st_ino) != (observed.st_dev, observed.st_ino):
+                return False
+            lock_path.unlink()
+            return True
+        except OSError:
+            return False
+        finally:
+            with suppress(OSError):
+                os.close(descriptor)
 
     def _acquire_lock(self, path: Path) -> Tuple[Optional[int], Path]:
         lock_path = path.with_name(path.name + '.lock')
         deadline = time.monotonic() + 1.0
         while True:
             try:
-                return os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY), lock_path
+                return os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), lock_path
             except FileExistsError:
-                try:
-                    if time.time() - lock_path.stat().st_mtime > 5.0:
-                        lock_path.unlink()
-                        continue
-                except OSError:
-                    pass
+                if self._remove_stale_lock(lock_path):
+                    continue
                 if time.monotonic() >= deadline:
                     return None, lock_path
                 time.sleep(0.01)
@@ -134,45 +186,71 @@ class AddressCache:
                 return None, lock_path
 
     def _release_lock(self, descriptor: int, lock_path: Path) -> None:
-        os.close(descriptor)
-        with suppress(OSError):
-            lock_path.unlink()
+        same = False
+        try:
+            try:
+                observed = os.fstat(descriptor)
+                current = lock_path.stat()
+                same = (current.st_dev, current.st_ino) == (observed.st_dev, observed.st_ino)
+            except OSError:
+                same = False
+        finally:
+            with suppress(OSError):
+                os.close(descriptor)
+        if same:
+            with suppress(OSError):
+                lock_path.unlink()
 
-    def remember(self, host: str, address: str) -> None:
+    def _sync(self) -> None:
+        path = self.path
+        if path is None or not self._dirty:
+            return
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            return
+        descriptor, lock_path = self._acquire_lock(path)
+        if descriptor is None:
+            return
+        try:
+            readable, current = self._read(path)
+            if not readable:
+                return
+            self._disk = dict(current)
+            self._loaded = True
+            merged = self._merge(current)
+            self._preferred = merged
+            if self._save(path, merged):
+                self._disk = merged
+                self._dirty.clear()
+        finally:
+            self._release_lock(descriptor, lock_path)
+
+    def remember(self, host: str, address: str, *, persist: bool = True) -> None:
+        self._ensure_process()
         with self._lock:
             path = self.path
             if path is None:
                 self._preferred[host] = address
                 return
-            try:
-                path.parent.mkdir(parents=True, exist_ok=True)
-            except OSError:
-                self._preferred[host] = address
-                self._dirty[host] = address
-                return
-            descriptor, lock_path = self._acquire_lock(path)
-            if descriptor is None:
-                self._preferred[host] = address
-                self._dirty[host] = address
-                return
-            try:
+            if not self._loaded:
                 readable, current = self._read(path)
-                if not readable:
-                    self._preferred[host] = address
-                    self._dirty[host] = address
-                    return
-                current.update(self._dirty)
-                if current.get(host) == address and not self._dirty:
-                    self._preferred = current
-                    return
-                current[host] = address
-                self._preferred = current
-                if self._save(path, current):
-                    self._dirty.clear()
-                else:
-                    self._dirty[host] = address
-            finally:
-                self._release_lock(descriptor, lock_path)
+                if readable:
+                    self._disk = current
+                    self._loaded = True
+            base: object = self._disk.get(host) if self._loaded else _UNKNOWN
+            previous = self._dirty.get(host)
+            if previous is not None:
+                base = previous[0]
+            self._dirty[host] = (base, address)
+            self._preferred[host] = address
+            if persist:
+                self._sync()
+
+    def flush(self) -> None:
+        self._ensure_process()
+        with self._lock:
+            self._sync()
 
     def _save(self, path: Path, values: Dict[str, str]) -> bool:
         try:
@@ -223,7 +301,6 @@ class AddressBackend(httpcore.SyncBackend):
             sock = socket.socket(family, socktype, protocol)
         except OSError as error:
             raise httpcore.ConnectError(str(error)) from None
-        connected = False
         try:
             if timeout is not None:
                 sock.settimeout(timeout)
@@ -233,14 +310,18 @@ class AddressBackend(httpcore.SyncBackend):
             for option in socket_options or ():
                 sock.setsockopt(*option)
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            connected = True
         except socket.timeout as error:
+            with suppress(OSError):
+                sock.close()
             raise httpcore.ConnectTimeout(str(error) or 'The address connection timed out.') from None
         except OSError as error:
-            raise httpcore.ConnectError(str(error)) from None
-        finally:
-            if not connected:
+            with suppress(OSError):
                 sock.close()
+            raise httpcore.ConnectError(str(error)) from None
+        except BaseException:
+            with suppress(OSError):
+                sock.close()
+            raise
         return SyncStream(sock)
 
 
@@ -254,8 +335,20 @@ class AddressTransport(httpx.BaseTransport):
         self._failed: Set[Tuple[str, str]] = set()
         self._resolved: Dict[Tuple[str, int], List[AddressInfo]] = {}
         self._lock = threading.Lock()
+        self._pid = os.getpid()
+
+    def _ensure_process(self) -> None:
+        pid = os.getpid()
+        if pid != self._pid:
+            # Pools and mutexes inherited across fork belong to the parent process.
+            self._pid = pid
+            self._lock = threading.Lock()
+            self._transports = {}
+            self._failed = set()
+            self._resolved = {}
 
     def _resolve(self, host: str, port: int) -> List[AddressInfo]:
+        self._ensure_process()
         key = (host, port)
         try:
             records = self.resolver(host, port)
@@ -276,6 +369,7 @@ class AddressTransport(httpx.BaseTransport):
         return preferred_first(records, self.cache.preferred(host))
 
     def _ordered(self, host: str, port: int) -> List[AddressInfo]:
+        self._ensure_process()
         records = self._resolve(host, port)
         with self._lock:
             failed = {address for failed_host, address in self._failed if failed_host == host}
@@ -289,6 +383,7 @@ class AddressTransport(httpx.BaseTransport):
         return records
 
     def _transport(self, record: AddressInfo, host: str) -> httpx.HTTPTransport:
+        self._ensure_process()
         key = host + '@' + repr(record[4])
         with self._lock:
             transport = self._transports.get(key)
@@ -299,21 +394,25 @@ class AddressTransport(httpx.BaseTransport):
             return transport
 
     def _mark_failed(self, host: str, record: AddressInfo) -> None:
+        self._ensure_process()
         with self._lock:
             self._failed.add((host, address_key(record)))
 
-    def _mark_answered(self, host: str, record: AddressInfo) -> None:
+    def _mark_answered(self, host: str, record: AddressInfo, *, cache: bool) -> None:
+        self._ensure_process()
         with self._lock:
             self._failed.discard((host, address_key(record)))
-        self.cache.remember(host, str(record[4][0]))
+        if cache:
+            self.cache.remember(host, str(record[4][0]), persist=False)
 
-    def _finish(self, host: str, record: AddressInfo, answered: bool) -> None:
+    def _finish(self, host: str, record: AddressInfo, answered: bool, *, cache: bool) -> None:
         if answered:
-            self._mark_answered(host, record)
+            self._mark_answered(host, record, cache=cache)
         else:
             self._mark_failed(host, record)
 
-    def handle_request(self, request: httpx.Request) -> httpx.Response:  # noqa: PLR0915
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        self._ensure_process()
         host = request.url.host
         port = request.url.port or (443 if request.url.scheme == 'https' else 80)
         records = self._ordered(host, port)
@@ -322,8 +421,19 @@ class AddressTransport(httpx.BaseTransport):
         extensions = cast(Dict[str, object], request.extensions)
         timeout_extension = extensions.get('timeout')
         timeout = cast(Dict[str, object], timeout_extension) if isinstance(timeout_extension, dict) else {}
-        connect_budget = cast(Optional[float], timeout.get('connect'))
-        remaining_budget = connect_budget
+        try:
+            return self._attempt(request, host, records, extensions, timeout)
+        finally:
+            if timeout_extension is None:
+                extensions.pop('timeout', None)
+            else:
+                extensions['timeout'] = timeout_extension
+
+    def _attempt(  # noqa: PLR0915
+        self, request: httpx.Request, host: str, records: List[AddressInfo],
+        extensions: Dict[str, object], timeout: Dict[str, object],
+    ) -> httpx.Response:
+        remaining_budget = cast(Optional[float], timeout.get('connect'))
         last_error: Optional[httpx.TransportError] = None
         last_response: Optional[httpx.Response] = None
         try:
@@ -349,39 +459,56 @@ class AddressTransport(httpx.BaseTransport):
                     if response.status_code in RETRYABLE_STATUSES or response.status_code >= 500:
                         self._mark_failed(host, record)
                         if last_response is not None:
-                            last_response.close()
+                            with suppress(Exception):
+                                last_response.close()
                         last_response = response
                         if request.method in SAFE_METHODS:
                             continue
                         return response
                     if last_response is not None:
-                        last_response.close()
+                        with suppress(Exception):
+                            last_response.close()
+                    def finish_error(answered: bool, selected: AddressInfo = record) -> None:
+                        self._finish(host, selected, answered, cache=False)
+
+                    response.stream = _ResultStream(
+                        cast(httpx.SyncByteStream, response.stream), finish_error, unread_answered=None,
+                    )
                     return response
                 if last_response is not None:
-                    last_response.close()
-                def finish(answered: bool, selected: AddressInfo = record) -> None:
-                    self._finish(host, selected, answered)
+                    with suppress(Exception):
+                        last_response.close()
+                skip_body = bool(extensions.get(SKIP_BODY_EXTENSION))
 
-                response.stream = _ResultStream(cast(httpx.SyncByteStream, response.stream), finish)
+                def finish(answered: bool, selected: AddressInfo = record) -> None:
+                    self._finish(host, selected, answered, cache=True)
+
+                response.stream = _ResultStream(
+                    cast(httpx.SyncByteStream, response.stream), finish, unread_answered=skip_body,
+                )
                 return response
             if last_response is not None:
                 return last_response
             if last_error is not None:
                 raise last_error
             raise httpx.ConnectTimeout('The connect budget was exhausted.')
-        finally:
-            if timeout_extension is None:
-                extensions.pop('timeout', None)
-            else:
-                extensions['timeout'] = timeout_extension
+        except BaseException:
+            if last_response is not None:
+                with suppress(Exception):
+                    last_response.close()
+            raise
 
     def close(self) -> None:
+        self._ensure_process()
         with self._lock:
             transports = list(self._transports.values())
             self._transports.clear()
             self._resolved.clear()
+            self._failed = set()
         for transport in transports:
-            transport.close()
+            with suppress(Exception):
+                transport.close()
+        self.cache.flush()
 
 
 def failover_transport(cache: AddressCache, resolver: Resolver = system_resolver) -> httpx.BaseTransport:

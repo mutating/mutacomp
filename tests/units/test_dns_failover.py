@@ -3,6 +3,7 @@
 import json
 import os
 import socket
+import ssl
 import struct
 import subprocess
 import sys
@@ -31,7 +32,7 @@ from mutacomp.api import API
 from mutacomp.errors import ServerUnavailableError
 from mutacomp.settings import Settings
 
-DEAD_ADDRESS = '192.0.2.1'
+DEAD_ADDRESS = '::1'
 ALIVE_ADDRESS = '127.0.0.1'
 TEST_HOST = 'api.mutacomp.test'
 AUTH_RESPONSE = b'{"valid":true,"scopes":["read","execute"]}'
@@ -74,10 +75,13 @@ class LocalDNS:
     def _response(self, query: bytes) -> bytes:
         _, question_end = _read_name(query, 12)
         question = query[12:question_end + 4]
-        answers = b''.join(
-            b'\xc0\x0c' + struct.pack('!HHIH', 1, 1, 0, 4) + socket.inet_aton(address)
-            for address in self.answers
-        )
+        answers = b''
+        for address in self.answers:
+            if ':' in address:
+                record_type, data = 28, socket.inet_pton(socket.AF_INET6, address)
+            else:
+                record_type, data = 1, socket.inet_aton(address)
+            answers += b'\xc0\x0c' + struct.pack('!HHIH', record_type, 1, 0, len(data)) + data
         return query[:2] + struct.pack('!HHHHH', 0x8180, 1, len(self.answers), 0, 0) + question + answers
 
     def resolve(self, host: str, port: int) -> List[addresses_module.AddressInfo]:
@@ -109,6 +113,11 @@ class LocalDNS:
             offset += length
             if record_type == 1 and record_class == 1:
                 result.append((socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, TEST_HOST, (socket.inet_ntoa(answer), port)))
+            elif record_type == 28 and record_class == 1:
+                result.append((
+                    socket.AF_INET6, socket.SOCK_STREAM, socket.IPPROTO_TCP, TEST_HOST,
+                    (socket.inet_ntop(socket.AF_INET6, answer), port, 0, 0),
+                ))
         return result
 
     def close(self) -> None:
@@ -132,6 +141,41 @@ class AuthServer:
 
         self.server = ThreadingHTTPServer((ALIVE_ADDRESS, 0), Handler)
         self.server.daemon_threads = True
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(1)
+
+
+CERTIFICATES = Path(__file__).with_name('certs')
+CERTIFICATE = CERTIFICATES / 'api.mutacomp.test.crt'
+PRIVATE_KEY = CERTIFICATES / 'api.mutacomp.test.key'
+
+
+class TLSServer:
+    """A local HTTPS server with a certificate for TEST_HOST."""
+
+    def __init__(self) -> None:
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                body = b'{}'
+                self.send_response(200)
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_args: object) -> None:
+                pass
+
+        self.server = ThreadingHTTPServer((ALIVE_ADDRESS, 0), Handler)
+        self.server.daemon_threads = True
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(CERTIFICATE, PRIVATE_KEY)
+        self.server.socket = context.wrap_socket(self.server.socket, server_side=True)
         self.port = self.server.server_address[1]
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
@@ -185,6 +229,15 @@ def auth_server():
 @pytest.fixture
 def reset_server():
     server = ResetServer()
+    try:
+        yield server
+    finally:
+        server.close()
+
+
+@pytest.fixture
+def tls_server():
+    server = TLSServer()
     try:
         yield server
     finally:
@@ -366,6 +419,7 @@ def test_address_cache_retains_memory_when_a_save_fails(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, 'replace', lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError('read only')))
     cache.remember(TEST_HOST, ALIVE_ADDRESS)
     assert cache.preferred(TEST_HOST) == ALIVE_ADDRESS
+    assert not list(tmp_path.glob('.addresses-*'))
 
 
 def test_address_cache_removes_a_stale_lock_and_times_out_a_live_one(tmp_path, monkeypatch):
@@ -380,8 +434,9 @@ def test_address_cache_removes_a_stale_lock_and_times_out_a_live_one(tmp_path, m
     assert not lock.exists()
 
     lock.write_text('live', encoding='utf-8')
-    ticks = iter((0.0, 2.0))
+    ticks = iter((0.0, 0.5, 2.0))
     monkeypatch.setattr(addresses_module.time, 'monotonic', lambda: next(ticks, 2.0))
+    monkeypatch.setattr(addresses_module.time, 'sleep', lambda _delay: None)
     cache.remember('other', DEAD_ADDRESS)
     assert cache.preferred('other') == DEAD_ADDRESS
     assert lock.exists()
@@ -415,6 +470,129 @@ def test_address_cache_only_merges_dirty_hosts(tmp_path, monkeypatch):
     assert json.loads(path.read_text(encoding='utf-8')) == {
         'a': '198.51.100.9', 'b': '192.0.2.2', 'c': '192.0.2.3',
     }
+    AddressCache(path).remember('b', '198.51.100.9')
+    assert cache.preferred('b') == '198.51.100.9'
+
+
+def test_address_cache_does_not_overwrite_a_newer_external_same_host_value(tmp_path, monkeypatch):
+    path = tmp_path / 'addresses.json'
+    path.write_text(json.dumps({'a': '203.0.113.1', 'b': '192.0.2.1'}), encoding='utf-8')
+    cache = AddressCache(path)
+    assert cache.preferred('a') == '203.0.113.1'
+    original_replace = Path.replace
+    monkeypatch.setattr(Path, 'replace', lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError('read only')))
+    cache.remember('a', '198.51.100.1')
+    monkeypatch.setattr(Path, 'replace', original_replace)
+    AddressCache(path).remember('a', '198.51.100.9')
+    cache.remember('c', '192.0.2.3')
+    assert json.loads(path.read_text(encoding='utf-8')) == {
+        'a': '198.51.100.9', 'b': '192.0.2.1', 'c': '192.0.2.3',
+    }
+    assert cache.preferred('a') == '198.51.100.9'
+
+
+def test_address_cache_persists_pending_hosts_on_a_same_address_retry(tmp_path, monkeypatch):
+    path = tmp_path / 'addresses.json'
+    path.write_text(json.dumps({'a': '192.0.2.1', 'b': '192.0.2.2'}), encoding='utf-8')
+    cache = AddressCache(path)
+    original_replace = Path.replace
+    monkeypatch.setattr(Path, 'replace', lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError('read only')))
+    cache.remember('b', '192.0.2.3')
+    monkeypatch.setattr(Path, 'replace', original_replace)
+    cache.remember('a', '192.0.2.1')
+    assert json.loads(path.read_text(encoding='utf-8')) == {'a': '192.0.2.1', 'b': '192.0.2.3'}
+
+
+def test_address_cache_ignores_a_lock_that_disappears_before_inspection(tmp_path, monkeypatch):
+    path = tmp_path / 'addresses.json'
+    lock = path.with_name(path.name + '.lock')
+    lock.write_text('stale', encoding='utf-8')
+    original_open = os.open
+
+    def unavailable(name, *args, **kwargs):
+        if str(name).endswith('.lock') and not args[0] & os.O_CREAT:
+            raise FileNotFoundError
+        return original_open(name, *args, **kwargs)
+
+    monkeypatch.setattr(addresses_module.os, 'open', unavailable)
+    assert not AddressCache(path)._remove_stale_lock(lock)
+
+
+def test_address_cache_survives_an_uninspectable_lock_descriptor(tmp_path):
+    path = tmp_path / 'addresses.json'
+    lock = path.with_name(path.name + '.lock')
+    lock.write_text('lock', encoding='utf-8')
+    descriptor = os.open(str(lock), os.O_RDWR)
+    os.close(descriptor)
+    AddressCache(path)._release_lock(descriptor, lock)
+    assert lock.exists()
+
+
+def test_address_cache_does_not_remove_a_new_lock_owner(tmp_path):
+    path = tmp_path / 'addresses.json'
+    lock = path.with_name(path.name + '.lock')
+    descriptor = os.open(str(lock), os.O_CREAT | os.O_RDWR, 0o600)
+    lock.unlink()
+    lock.write_text('new owner', encoding='utf-8')
+    AddressCache(path)._release_lock(descriptor, lock)
+    assert lock.exists()
+
+
+def test_address_cache_survives_a_lock_close_error(tmp_path, monkeypatch):
+    path = tmp_path / 'addresses.json'
+    lock = path.with_name(path.name + '.lock')
+    descriptor = os.open(str(lock), os.O_CREAT | os.O_RDWR, 0o600)
+    monkeypatch.setattr(addresses_module.os, 'close', lambda _descriptor: (_ for _ in ()).throw(OSError('close failed')))
+    AddressCache(path)._release_lock(descriptor, lock)
+    assert not lock.exists()
+
+
+def test_address_cache_does_not_break_a_replaced_stale_lock(tmp_path, monkeypatch):
+    path = tmp_path / 'addresses.json'
+    lock = path.with_name(path.name + '.lock')
+    lock.write_text('stale', encoding='utf-8')
+    old = time.time() - 10
+    os.utime(lock, (old, old))
+    original_stat = Path.stat
+
+    def replaced_stat(self, *args, **kwargs):
+        if self == lock:
+            lock.unlink()
+            lock.write_text('new', encoding='utf-8')
+        return original_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'stat', replaced_stat)
+    ticks = iter((0.0, 2.0))
+    monkeypatch.setattr(addresses_module.time, 'monotonic', lambda: next(ticks, 2.0))
+    AddressCache(path).remember(TEST_HOST, ALIVE_ADDRESS)
+    assert lock.exists()
+
+
+def test_address_cache_replaces_its_process_after_a_fork(monkeypatch):
+    cache = AddressCache()
+    cache._lock.acquire()
+    original_pid = os.getpid()
+    monkeypatch.setattr(addresses_module.os, 'getpid', lambda: original_pid + 1)
+    assert cache.preferred(TEST_HOST) is None
+    assert cache._lock.acquire(blocking=False)
+    cache._lock.release()
+
+
+def test_transport_replaces_its_process_after_a_fork(tmp_path, monkeypatch):
+    transport = AddressTransport(AddressCache(tmp_path / 'addresses.json'), lambda _host, _port: records(80))
+    transport._lock.acquire()
+    transport._transports['old'] = FakeTransport(None, [], 'old')
+    transport._failed.add((TEST_HOST, 'old'))
+    transport._resolved[(TEST_HOST, 80)] = records(80)
+    original_pid = os.getpid()
+    monkeypatch.setattr(addresses_module.os, 'getpid', lambda: original_pid + 1)
+    assert [record[4][0] for record in transport._ordered(TEST_HOST, 80)] == [ALIVE_ADDRESS]
+    assert transport._transports == {}
+    assert transport._failed == set()
+    assert transport._resolved
+    assert transport._lock.acquire(blocking=False)
+    transport._lock.release()
+    transport.close()
 
 
 def test_address_cache_handles_lock_and_parent_failures(tmp_path, monkeypatch):
@@ -440,10 +618,13 @@ def test_address_cache_handles_lock_and_parent_failures(tmp_path, monkeypatch):
 
     lock = path.with_name(path.name + '.lock')
     lock.write_text('live', encoding='utf-8')
+    old = time.time() - 10
+    os.utime(lock, (old, old))
     original_stat = Path.stat
 
     def broken_stat(self, *args, **kwargs):
         if self == lock:
+            lock.unlink()
             raise FileNotFoundError
         return original_stat(self, *args, **kwargs)
 
@@ -452,11 +633,15 @@ def test_address_cache_handles_lock_and_parent_failures(tmp_path, monkeypatch):
     monkeypatch.setattr(addresses_module.time, 'monotonic', lambda: next(ticks, 2.0))
     cache.remember('other', DEAD_ADDRESS)
     assert cache.preferred('other') == DEAD_ADDRESS
+    monkeypatch.setattr(Path, 'stat', original_stat)
+    assert not lock.exists()
 
 
 def test_address_cache_serializes_concurrent_processes(tmp_path):
     path = tmp_path / 'addresses.json'
-    barrier = tmp_path / 'barrier'
+    start = tmp_path / 'start'
+    release = tmp_path / 'release'
+    ready = [tmp_path / 'ready-one', tmp_path / 'ready-two']
     code = (
         "import sys, time\n"
         "from pathlib import Path\n"
@@ -464,22 +649,38 @@ def test_address_cache_serializes_concurrent_processes(tmp_path):
         "while not Path(sys.argv[2]).exists(): time.sleep(0.01)\n"
         "original = AddressCache._save\n"
         "def slow(self, path, values):\n"
-        "    time.sleep(0.15)\n"
+        "    Path(sys.argv[4]).write_text('ready')\n"
+        "    while not Path(sys.argv[3]).exists(): time.sleep(0.01)\n"
         "    return original(self, path, values)\n"
         "AddressCache._save = slow\n"
-        "AddressCache(Path(sys.argv[1])).remember(sys.argv[3], sys.argv[4])\n"
+        "AddressCache(Path(sys.argv[1])).remember(sys.argv[5], sys.argv[6])\n"
     )
     root = Path(__file__).resolve().parents[2]
     processes = [
         subprocess.Popen(
-            [sys.executable, '-c', code, str(path), str(barrier), host, address],
+            [sys.executable, '-c', code, str(path), str(start), str(release), str(ready_path), host, address],
             env={**os.environ, 'PYTHONPATH': str(root)},
         )
-        for host, address in (('one.example', '192.0.2.1'), ('two.example', '192.0.2.2'))
+        for ready_path, host, address in zip(
+            ready, ('one.example', 'two.example'), ('192.0.2.1', '192.0.2.2'),
+        )
     ]
-    barrier.write_text('go', encoding='utf-8')
-    for process in processes:
-        assert process.wait(timeout=10) == 0
+    try:
+        start.write_text('go', encoding='utf-8')
+        deadline = time.perf_counter() + 5
+        while not any(item.exists() for item in ready) and time.perf_counter() < deadline:
+            time.sleep(0.01)
+        assert any(item.exists() for item in ready)
+        time.sleep(0.2)
+        assert sum(item.exists() for item in ready) == 1
+    finally:
+        release.write_text('go', encoding='utf-8')
+        for process in processes:
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
     content = json.loads(path.read_text(encoding='utf-8'))
     assert content == {'one.example': '192.0.2.1', 'two.example': '192.0.2.2'}
 
@@ -615,6 +816,28 @@ def test_address_backend_maps_socket_failures(failure, expected, message, monkey
     assert closed == [True]
 
 
+def test_address_backend_closes_a_socket_after_an_unexpected_error(monkeypatch):
+    closed = []
+
+    class FailingSocket:
+        def __init__(self, *_args):
+            pass
+
+        def settimeout(self, _timeout):
+            pass
+
+        def connect(self, _address):
+            raise RuntimeError('interrupted')
+
+        def close(self):
+            closed.append(True)
+
+    monkeypatch.setattr(addresses_module.socket, 'socket', FailingSocket)
+    with pytest.raises(RuntimeError, match='interrupted'):
+        AddressBackend(records(80)[0]).connect_tcp(TEST_HOST, 80, timeout=1)
+    assert closed == [True]
+
+
 def test_address_backend_maps_socket_creation_failure(monkeypatch):
     def broken_socket(*_args):
         raise OSError(97, 'address family not supported')
@@ -640,7 +863,7 @@ def test_transport_marks_a_partially_read_body_as_failed(tmp_path, monkeypatch):
     transport.close()
 
 
-def test_transport_caches_an_unread_successful_response_on_close(tmp_path, monkeypatch):
+def test_transport_does_not_cache_an_unread_response_with_required_body(tmp_path, monkeypatch):
     cache = AddressCache(tmp_path / 'addresses.json')
     transport = AddressTransport(cache, lambda _host, _port: records(80))
     attempts: List[str] = []
@@ -650,20 +873,43 @@ def test_transport_caches_an_unread_successful_response_on_close(tmp_path, monke
     response = transport.handle_request(httpx.Request('GET', 'http://api.mutacomp.test/v1'))
     response.close()
     response.close()
+    assert transport._failed == {(TEST_HOST, repr(('127.0.0.1', 80)))}
+    assert cache.preferred(TEST_HOST) is None
+    transport.close()
+
+
+def test_transport_caches_an_unread_response_when_its_body_is_skipped(tmp_path, monkeypatch):
+    cache = AddressCache(tmp_path / 'addresses.json')
+    transport = AddressTransport(cache, lambda _host, _port: records(80))
+    attempts: List[str] = []
+    monkeypatch.setattr(transport, '_transport', fake_transport({
+        '127.0.0.1': FakeTransport(None, attempts, '127.0.0.1'),
+    }))
+    request = httpx.Request('GET', 'http://api.mutacomp.test/v1')
+    request.extensions[addresses_module.SKIP_BODY_EXTENSION] = True
+    response = transport.handle_request(request)
+    response.close()
+    response.close()
     assert transport._failed == set()
     assert cache.preferred(TEST_HOST) == ALIVE_ADDRESS
     transport.close()
 
 
-def test_transport_reuses_and_closes_per_address_pools(tmp_path):
+def test_transport_reuses_and_closes_per_address_pools(tmp_path, monkeypatch):
     first = (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, TEST_HOST, ('192.0.2.1', 80))
     second = (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, TEST_HOST, ('192.0.2.2', 80))
     transport = AddressTransport(AddressCache(tmp_path / 'addresses.json'), lambda _host, _port: [first, second])
+    transport._resolve(TEST_HOST, 80)
     pool = transport._transport(first, TEST_HOST)
     assert transport._transport(first, TEST_HOST) is pool
     assert transport._transport(second, TEST_HOST) is not pool
+    closed = []
+    original_close = pool.close
+    monkeypatch.setattr(pool, 'close', lambda: (closed.append(pool), original_close()))
     transport.close()
+    assert closed == [pool]
     assert transport._transports == {}
+    assert transport._resolved == {}
     transport.close()
 
 
@@ -707,23 +953,54 @@ def test_transport_reuses_resolved_addresses_when_dns_temporarily_fails(failure,
     cache = AddressCache(tmp_path / 'addresses.json')
     calls = []
 
+    first_record = (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, TEST_HOST, ('192.0.2.1', 80))
+    second_record = (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, TEST_HOST, ('192.0.2.2', 80))
+    cache.remember(TEST_HOST, '192.0.2.2')
+
     def resolver(_host, _port):
         calls.append(1)
         if len(calls) > 1:
             if failure == 'raise':
                 raise socket.gaierror('temporary DNS failure')
             return []
-        return records(80)
+        return [first_record, second_record]
 
     transport = AddressTransport(cache, resolver)
     attempts: List[str] = []
-    fake = FakeTransport(None, attempts, '127.0.0.1')
-    monkeypatch.setattr(transport, '_transport', lambda _record, _host: fake)
+    monkeypatch.setattr(transport, '_transport', fake_transport({
+        '192.0.2.1': FakeTransport(httpx.ConnectError('refused'), attempts, '192.0.2.1'),
+        '192.0.2.2': FakeTransport(None, attempts, '192.0.2.2'),
+    }))
     first = transport.handle_request(httpx.Request('GET', 'http://api.mutacomp.test/v1'))
     assert first.read() == b'{}'
     second = transport.handle_request(httpx.Request('GET', 'http://api.mutacomp.test/v1'))
     assert second.read() == b'{}'
-    assert attempts == ['127.0.0.1', '127.0.0.1']
+    assert attempts == ['192.0.2.2', '192.0.2.2']
+    transport.close()
+
+
+def test_transport_verifies_tls_and_fails_over_after_a_handshake_error(tmp_path, monkeypatch, reset_server, tls_server):
+    client_context = ssl.create_default_context(cafile=str(CERTIFICATE))
+    original = httpx.HTTPTransport
+
+    class TLSHTTPTransport(original):
+        def __init__(self, *args, **kwargs):
+            kwargs['verify'] = client_context
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(addresses_module.httpx, 'HTTPTransport', TLSHTTPTransport)
+    cache = AddressCache(tmp_path / 'addresses.json')
+    transport = AddressTransport(cache, lambda _host, _port: [
+        (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, TEST_HOST, (ALIVE_ADDRESS, reset_server.port)),
+        (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, TEST_HOST, (ALIVE_ADDRESS, tls_server.port)),
+    ])
+    response = transport.handle_request(httpx.Request('GET', f'https://{TEST_HOST}:{tls_server.port}/v1'))
+    assert response.read() == b'{}'
+    assert reset_server.connections == 1
+    assert cache.preferred(TEST_HOST) == ALIVE_ADDRESS
+
+    with pytest.raises(httpx.ConnectError, match='certificate'):
+        transport.handle_request(httpx.Request('GET', f'https://wrong.mutacomp.test:{tls_server.port}/v1'))
     transport.close()
 
 
@@ -877,6 +1154,23 @@ def test_transport_does_not_cache_non_success_responses(status, tmp_path, monkey
     response.close()
     assert response.status_code == status
     assert cache.preferred(TEST_HOST) is None
+    assert transport._failed == set()
+    transport.close()
+
+
+def test_transport_clears_failure_after_a_complete_non_success_body(tmp_path, monkeypatch):
+    cache = AddressCache(tmp_path / 'addresses.json')
+    transport = AddressTransport(cache, lambda _host, _port: records(80))
+    attempts: List[str] = []
+    record = records(80)[0]
+    transport._failed.add((TEST_HOST, address_key(record)))
+    monkeypatch.setattr(transport, '_transport', fake_transport({
+        '127.0.0.1': FakeTransport(None, attempts, '127.0.0.1', status=404),
+    }))
+    response = transport.handle_request(httpx.Request('GET', 'http://api.mutacomp.test/v1'))
+    assert response.read() == b'{}'
+    assert transport._failed == set()
+    assert cache.preferred(TEST_HOST) is None
     transport.close()
 
 
@@ -956,6 +1250,63 @@ def test_transport_closes_a_retryable_response_before_a_non_retryable_one(tmp_pa
     transport.close()
 
 
+def test_transport_marks_an_aborted_non_success_body_as_failed(tmp_path, monkeypatch):
+    cache = AddressCache(tmp_path / 'addresses.json')
+    transport = AddressTransport(cache, lambda _host, _port: records(80))
+    attempts: List[str] = []
+
+    class BrokenStream(httpx.SyncByteStream):
+        def __iter__(self):
+            raise httpx.RemoteProtocolError('truncated')
+
+    class BrokenTransport(FakeTransport):
+        def handle_request(self, _request):
+            self.attempts.append(self.name)
+            return httpx.Response(404, stream=BrokenStream())
+
+    monkeypatch.setattr(transport, '_transport', fake_transport({
+        '127.0.0.1': BrokenTransport(None, attempts, '127.0.0.1'),
+    }))
+    response = transport.handle_request(httpx.Request('GET', 'http://api.mutacomp.test/v1'))
+    with pytest.raises(httpx.RemoteProtocolError):
+        response.read()
+    assert transport._failed == {(TEST_HOST, repr(('127.0.0.1', 80)))}
+    assert cache.preferred(TEST_HOST) is None
+    transport.close()
+
+
+def test_transport_closes_a_held_response_before_an_unexpected_error(tmp_path, monkeypatch):
+    cache = AddressCache(tmp_path / 'addresses.json')
+    transport = AddressTransport(cache, lambda _host, _port: [
+        (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, TEST_HOST, ('192.0.2.1', 80)),
+        (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, TEST_HOST, ('192.0.2.2', 80)),
+    ])
+    attempts: List[str] = []
+    first = FakeTransport(None, attempts, '192.0.2.1', status=503)
+    second = FakeTransport(RuntimeError('unexpected'), attempts, '192.0.2.2')
+    monkeypatch.setattr(transport, '_transport', fake_transport({'192.0.2.1': first, '192.0.2.2': second}))
+    with pytest.raises(RuntimeError):
+        transport.handle_request(httpx.Request('GET', 'http://api.mutacomp.test/v1'))
+    assert first.responses[0].is_closed
+    transport.close()
+
+
+def test_transport_defers_cache_persistence_until_close(tmp_path, monkeypatch):
+    path = tmp_path / 'addresses.json'
+    cache = AddressCache(path)
+    transport = AddressTransport(cache, lambda _host, _port: records(80))
+    attempts: List[str] = []
+    monkeypatch.setattr(transport, '_transport', fake_transport({
+        '127.0.0.1': FakeTransport(None, attempts, '127.0.0.1'),
+    }))
+    response = transport.handle_request(httpx.Request('GET', 'http://api.mutacomp.test/v1'))
+    assert response.read() == b'{}'
+    assert cache.preferred(TEST_HOST) == ALIVE_ADDRESS
+    assert not path.exists()
+    transport.close()
+    assert path.exists()
+
+
 def test_transport_marks_a_failed_body_read_for_the_next_attempt(tmp_path, monkeypatch):
     cache = AddressCache(tmp_path / 'addresses.json')
     transport = AddressTransport(cache, lambda _host, _port: [
@@ -990,36 +1341,143 @@ def test_transport_marks_a_failed_body_read_for_the_next_attempt(tmp_path, monke
     transport.close()
 
 
+@pytest.mark.parametrize('method', ['POST', 'PUT', 'PATCH', 'DELETE'])
 @pytest.mark.parametrize('status', [408, 425, 429, 500, 503, 504])
-def test_transport_returns_a_retryable_response_for_a_post(status, tmp_path, monkeypatch):
+def test_transport_returns_a_retryable_response_for_an_unsafe_method(method, status, tmp_path, monkeypatch):
+    cache = AddressCache(tmp_path / 'addresses.json')
+    transport = AddressTransport(cache, lambda _host, _port: [
+        (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, TEST_HOST, ('192.0.2.1', 80)),
+        (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, TEST_HOST, ('192.0.2.2', 80)),
+    ])
+    attempts: List[str] = []
+    monkeypatch.setattr(transport, '_transport', fake_transport({
+        '192.0.2.1': FakeTransport(None, attempts, '192.0.2.1', status=status),
+        '192.0.2.2': FakeTransport(None, attempts, '192.0.2.2'),
+    }))
+    response = transport.handle_request(httpx.Request(method, 'http://api.mutacomp.test/v1'))
+    assert response.status_code == status
+    assert response.read() == b'{}'
+    assert attempts == ['192.0.2.1']
+    assert cache.preferred(TEST_HOST) is None
+    assert transport._failed == {(TEST_HOST, repr(('192.0.2.1', 80)))}
+    transport.close()
+
+
+@pytest.mark.parametrize('method', ['POST', 'PUT', 'PATCH', 'DELETE'])
+@pytest.mark.parametrize('failure', [httpx.ReadError('lost response'), httpx.WriteError('write failed')])
+def test_transport_does_not_retry_an_uncertain_unsafe_request(method, failure, tmp_path, monkeypatch):
+    cache = AddressCache(tmp_path / 'addresses.json')
+    transport = AddressTransport(cache, lambda _host, _port: [
+        (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, TEST_HOST, ('192.0.2.1', 80)),
+        (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, TEST_HOST, ('192.0.2.2', 80)),
+    ])
+    attempts: List[str] = []
+    monkeypatch.setattr(transport, '_transport', fake_transport({
+        '192.0.2.1': FakeTransport(failure, attempts, '192.0.2.1'),
+        '192.0.2.2': FakeTransport(None, attempts, '192.0.2.2'),
+    }))
+    with pytest.raises(type(failure)):
+        transport.handle_request(httpx.Request(method, 'http://api.mutacomp.test/v1'))
+    assert attempts == ['192.0.2.1']
+    assert transport._failed == {(TEST_HOST, repr(('192.0.2.1', 80)))}
+    assert cache.preferred(TEST_HOST) is None
+    transport.close()
+
+
+@pytest.mark.parametrize('method', ['GET', 'HEAD', 'OPTIONS', 'TRACE'])
+def test_transport_fails_over_safe_methods_after_a_retryable_response(method, tmp_path, monkeypatch):
+    cache = AddressCache(tmp_path / 'addresses.json')
+    transport = AddressTransport(cache, lambda _host, _port: [
+        (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, TEST_HOST, ('192.0.2.1', 80)),
+        (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, TEST_HOST, ('192.0.2.2', 80)),
+    ])
+    attempts: List[str] = []
+    monkeypatch.setattr(transport, '_transport', fake_transport({
+        '192.0.2.1': FakeTransport(None, attempts, '192.0.2.1', status=503),
+        '192.0.2.2': FakeTransport(None, attempts, '192.0.2.2'),
+    }))
+    response = transport.handle_request(httpx.Request(method, 'http://api.mutacomp.test/v1'))
+    assert response.read() == b'{}'
+    assert attempts == ['192.0.2.1', '192.0.2.2']
+    transport.close()
+
+
+@pytest.mark.parametrize(('scheme', 'port'), [('http', 80), ('https', 443)])
+def test_transport_uses_the_default_port_for_each_scheme(scheme, port, tmp_path, monkeypatch):
+    seen = []
+
+    def resolver(_host, resolved_port):
+        seen.append(resolved_port)
+        return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, TEST_HOST, (ALIVE_ADDRESS, resolved_port))]
+
+    transport = AddressTransport(AddressCache(tmp_path / 'addresses.json'), resolver)
+    attempts: List[str] = []
+    monkeypatch.setattr(transport, '_transport', fake_transport({
+        ALIVE_ADDRESS: FakeTransport(None, attempts, ALIVE_ADDRESS),
+    }))
+    response = transport.handle_request(httpx.Request('GET', f'{scheme}://api.mutacomp.test/v1'))
+    assert response.read() == b'{}'
+    assert seen == [port]
+    transport.close()
+
+
+def test_transport_uses_secure_http_transport_defaults(tmp_path, monkeypatch):
+    created = []
+    original = httpx.HTTPTransport
+
+    class SpyTransport(original):
+        def __init__(self, *args, **kwargs):
+            created.append(kwargs)
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(addresses_module.httpx, 'HTTPTransport', SpyTransport)
+    transport = AddressTransport(AddressCache(tmp_path / 'addresses.json'), lambda _host, _port: records(80))
+    transport._transport(records(80)[0], TEST_HOST)
+    assert created
+    assert created[0].get('trust_env') is False
+    assert created[0].get('verify') is not False
+    transport.close()
+
+
+def test_transport_marks_non_retryable_responses_without_failing_the_address(tmp_path, monkeypatch):
     cache = AddressCache(tmp_path / 'addresses.json')
     transport = AddressTransport(cache, lambda _host, _port: records(80))
     attempts: List[str] = []
     monkeypatch.setattr(transport, '_transport', fake_transport({
-        '127.0.0.1': FakeTransport(None, attempts, '127.0.0.1', status=status),
+        '127.0.0.1': FakeTransport(None, attempts, '127.0.0.1', status=404),
     }))
     response = transport.handle_request(httpx.Request('POST', 'http://api.mutacomp.test/v1'))
-    assert response.status_code == status
-    assert response.read() == b'{}'
-    assert attempts == ['127.0.0.1']
+    assert response.status_code == 404
+    assert transport._failed == set()
     assert cache.preferred(TEST_HOST) is None
-    assert transport._failed == {(TEST_HOST, repr(('127.0.0.1', 80)))}
+    response.close()
+    assert transport._failed == set()
+    assert cache.preferred(TEST_HOST) is None
     transport.close()
 
 
-def test_transport_does_not_retry_a_read_error_for_a_post(tmp_path, monkeypatch):
+def test_transport_recovers_a_previously_failed_address(tmp_path, monkeypatch):
     cache = AddressCache(tmp_path / 'addresses.json')
     transport = AddressTransport(cache, lambda _host, _port: [
         (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, TEST_HOST, ('192.0.2.1', 80)),
+        (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, TEST_HOST, ('192.0.2.2', 80)),
     ])
     attempts: List[str] = []
-    monkeypatch.setattr(transport, '_transport', fake_transport({
-        '192.0.2.1': FakeTransport(httpx.ReadError('lost response'), attempts, '192.0.2.1'),
-    }))
-    with pytest.raises(httpx.ReadError):
-        transport.handle_request(httpx.Request('POST', 'http://api.mutacomp.test/v1'))
+    first = FakeTransport(httpx.ConnectError('refused'), attempts, '192.0.2.1')
+    second = FakeTransport(httpx.ConnectError('refused'), attempts, '192.0.2.2')
+    monkeypatch.setattr(transport, '_transport', fake_transport({'192.0.2.1': first, '192.0.2.2': second}))
+    with pytest.raises(httpx.ConnectError):
+        transport.handle_request(httpx.Request('GET', 'http://api.mutacomp.test/v1'))
+    assert len(transport._failed) == 2
+
+    attempts.clear()
+    first.outcome = None
+    second.outcome = None
+    response = transport.handle_request(httpx.Request('GET', 'http://api.mutacomp.test/v1'))
+    assert response.read() == b'{}'
     assert attempts == ['192.0.2.1']
-    assert transport._failed == {(TEST_HOST, repr(('192.0.2.1', 80)))}
+    assert transport._failed == set()
+    assert cache.preferred(TEST_HOST) == '192.0.2.1'
     transport.close()
 
 

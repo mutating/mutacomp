@@ -4,6 +4,7 @@ import getpass
 import json
 import sys
 import warnings
+from types import SimpleNamespace
 
 import httpx
 import keyring
@@ -11,6 +12,7 @@ import pytest
 from skelet import Storage
 from throng.errors import ThrongError
 
+import mutacomp.auth
 from mutacomp import MutacompManager, Settings
 from mutacomp.errors import (
     AuthenticationCancelledError,
@@ -212,6 +214,36 @@ def test_init_refuses_any_echoing_fallback(mode, monkeypatch):
             warnings.warn('echo', getpass.GetPassWarning, stacklevel=1)
             return 'secret'
         monkeypatch.setattr(getpass, 'getpass', warn)
+    with pytest.raises(NonInteractiveError):
+        MutacompManager().init()
+
+
+@pytest.mark.parametrize('stream', ['stdin', 'stderr'])
+def test_init_reports_a_missing_terminal_stream_as_noninteractive(stream, monkeypatch):
+    """A closed or detached standard stream must not escape as an attribute error."""
+    terminal = SimpleNamespace(
+        stdin=SimpleNamespace(isatty=lambda: True),
+        stderr=SimpleNamespace(isatty=lambda: True),
+        stdout=SimpleNamespace(write=lambda _value: None),
+    )
+    setattr(terminal, stream, None)
+    monkeypatch.setattr(mutacomp.auth, 'sys', terminal)
+    with pytest.raises(NonInteractiveError):
+        MutacompManager().init()
+
+
+@pytest.mark.parametrize('failure', [AttributeError('detached'), OSError('closed'), TypeError('not callable'), ValueError('closed')])
+def test_init_reports_an_unusable_terminal_as_noninteractive(failure, monkeypatch):
+    """Terminal probe failures must use the documented non-interactive path."""
+    def broken():
+        raise failure
+
+    terminal = SimpleNamespace(
+        stdin=SimpleNamespace(isatty=broken),
+        stderr=SimpleNamespace(isatty=lambda: True),
+        stdout=SimpleNamespace(write=lambda _value: None),
+    )
+    monkeypatch.setattr(mutacomp.auth, 'sys', terminal)
     with pytest.raises(NonInteractiveError):
         MutacompManager().init()
 
