@@ -3,6 +3,7 @@
 import os
 import stat
 import tarfile
+import unicodedata
 from io import BytesIO
 from pathlib import Path
 from typing import List, NoReturn, Optional
@@ -23,7 +24,8 @@ def _actual_name(parent: Path, name: str) -> Path:
         return parent / name
     if name in entries:
         return parent / name
-    matches = [entry for entry in entries if entry.casefold() == name.casefold()]
+    normalized = unicodedata.normalize('NFC', name).casefold()
+    matches = [entry for entry in entries if unicodedata.normalize('NFC', entry).casefold() == normalized]
     return parent / matches[0] if len(matches) == 1 else parent / name
 
 

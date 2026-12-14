@@ -121,9 +121,32 @@ def test_symlink_component_lookup_is_case_insensitive_and_best_effort(tmp_path, 
     target.write_text('payload')
     assert _actual_name(tmp_path, 'Target.txt') == target
     assert _actual_name(tmp_path, 'TARGET.TXT') == target
+    assert _actual_name(tmp_path, 'Cafe\u0301.txt') == tmp_path / 'Cafe\u0301.txt'
+    normalized = tmp_path / 'Café.txt'
+    normalized.write_text('payload')
+    assert _actual_name(tmp_path, 'Cafe\u0301.txt') == normalized
     assert _actual_name(tmp_path, 'Missing.txt') == tmp_path / 'Missing.txt'
     monkeypatch.setattr(os, 'scandir', lambda _path: (_ for _ in ()).throw(PermissionError('denied')))
     assert _actual_name(tmp_path, 'TARGET.TXT') == tmp_path / 'TARGET.TXT'
+
+
+def test_symlink_component_names_use_normalized_unicode(tmp_path):
+    """A normalization-variant internal link must get a portable archive linkname."""
+    root = tmp_path / 'Root'
+    target = root / 'Café.txt'
+    directory = root / 'Sub'
+    directory.mkdir(parents=True)
+    target.write_text('payload')
+    if not (root / 'Cafe\u0301.txt').exists():
+        pytest.skip('A normalization-insensitive filesystem is required')
+    try:
+        (directory / 'link').symlink_to(str(root / 'Cafe\u0301.txt'))
+    except OSError:
+        pytest.skip('Symlink privileges unavailable')
+    with open_tar(fileobj=BytesIO(MutacompManager(root).read())) as archive:
+        link = archive.getmember('Sub/link')
+        assert link.issym()
+        assert link.linkname == '../Café.txt'
 
 
 def test_relative_target_distinguishes_inside_and_outside(tmp_path):

@@ -536,12 +536,42 @@ def test_address_cache_does_not_overwrite_a_newer_external_same_host_value(tmp_p
     assert cache.preferred('a') == '198.51.100.9'
 
 
+def test_address_cache_drops_dirty_values_when_disk_wins(tmp_path, monkeypatch):
+    path = tmp_path / 'addresses.json'
+    path.write_text(json.dumps({'a': '203.0.113.1'}), encoding='utf-8')
+    cache = AddressCache(path)
+    original_replace = Path.replace
+    monkeypatch.setattr(Path, 'replace', lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError('read only')))
+    cache.remember('a', '203.0.113.2')
+    monkeypatch.setattr(Path, 'replace', original_replace)
+    AddressCache(path).remember('a', '203.0.113.9')
+    assert cache.preferred('a') == '203.0.113.9'
+    path.write_text('{}', encoding='utf-8')
+    cache.flush()
+    assert json.loads(path.read_text(encoding='utf-8')) == {}
+    assert cache.preferred('a') is None
+
+
 def test_address_cache_fresh_observation_wins_after_a_stale_load(tmp_path):
     path = tmp_path / 'addresses.json'
     path.write_text(json.dumps({'a.example': '203.0.113.1'}), encoding='utf-8')
     cache = AddressCache(path)
     assert cache.preferred('a.example') == '203.0.113.1'
     AddressCache(path).remember('a.example', '203.0.113.2')
+    cache.remember('a.example', '203.0.113.3')
+    assert json.loads(path.read_text(encoding='utf-8')) == {'a.example': '203.0.113.3'}
+    assert cache.preferred('a.example') == '203.0.113.3'
+
+
+def test_address_cache_fresh_observation_wins_after_a_failed_save(tmp_path, monkeypatch):
+    path = tmp_path / 'addresses.json'
+    path.write_text(json.dumps({'a.example': '203.0.113.1'}), encoding='utf-8')
+    cache = AddressCache(path)
+    original_replace = Path.replace
+    monkeypatch.setattr(Path, 'replace', lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError('read only')))
+    cache.remember('a.example', '203.0.113.2')
+    monkeypatch.setattr(Path, 'replace', original_replace)
+    AddressCache(path).remember('a.example', '203.0.113.9')
     cache.remember('a.example', '203.0.113.3')
     assert json.loads(path.read_text(encoding='utf-8')) == {'a.example': '203.0.113.3'}
     assert cache.preferred('a.example') == '203.0.113.3'
@@ -767,6 +797,17 @@ def test_transport_replaces_its_process_after_a_fork(tmp_path, monkeypatch):
     assert transport._lock.acquire(blocking=False)
     transport._lock.release()
     transport.close()
+
+
+def test_address_cache_replaces_its_process_before_remember(monkeypatch):
+    cache = AddressCache()
+    cache._lock.acquire()
+    old_lock = cache._lock
+    original_pid = os.getpid()
+    monkeypatch.setattr(addresses_module.os, 'getpid', lambda: original_pid + 1)
+    cache.remember(TEST_HOST, ALIVE_ADDRESS, persist=False)
+    assert cache._lock is not old_lock
+    assert cache.preferred(TEST_HOST) == ALIVE_ADDRESS
 
 
 def test_address_cache_replaces_its_process_before_the_first_flush(tmp_path, monkeypatch):

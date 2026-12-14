@@ -255,12 +255,8 @@ class AddressCache:
             if path is None:
                 self._preferred[host] = address
                 return
-            previous = self._dirty.get(host)
-            if previous is not None:
-                base = previous[0]
-            else:
-                readable, current = self._read(path)
-                base = current.get(host) if readable else _UNKNOWN
+            readable, current = self._read(path)
+            base = current.get(host) if readable else _UNKNOWN
             self._dirty[host] = (base, address)
             self._preferred[host] = address
             if persist:

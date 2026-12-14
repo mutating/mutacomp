@@ -169,19 +169,33 @@ def test_stream_silencing_replaces_a_broken_descriptor(monkeypatch):
     read_descriptor, write_descriptor = os.pipe()
     stream = os.fdopen(write_descriptor, 'w')
     target = stream.fileno()
-    calls = []
+    duplicated = []
+    closed = []
+    original_open = streams_module.os.open
     original_dup2 = streams_module.os.dup2
+    original_close = streams_module.os.close
+
+    def record_open(*args, **kwargs):
+        return original_open(*args, **kwargs)
 
     def record_dup2(source, destination):
-        calls.append(destination)
+        duplicated.append(destination)
         original_dup2(source, destination)
 
+    def record_close(descriptor):
+        closed.append(descriptor)
+        original_close(descriptor)
+
+    monkeypatch.setattr(streams_module.os, 'open', record_open)
     monkeypatch.setattr(streams_module.os, 'dup2', record_dup2)
+    monkeypatch.setattr(streams_module.os, 'close', record_close)
     try:
         streams_module._silence(stream)
     finally:
         stream.close()
-    assert calls == [target]
+    assert duplicated == [target]
+    assert len(closed) == 1
+    assert closed[0] != target
     assert os.read(read_descriptor, 1) == b''
     os.close(read_descriptor)
 
@@ -216,6 +230,16 @@ def test_cli_help_survives_a_broken_stdout(monkeypatch):
     with pytest.raises(SystemExit) as caught:
         main(['--help'])
     assert caught.value.code == 0
+
+
+@pytest.mark.parametrize(('command', 'method'), [('init', 'init'), ('status', 'status')])
+def test_cli_keyboard_interrupt_is_concise(command, method, monkeypatch, capsys):
+    def interrupt(_self):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(MutacompManager, method, interrupt)
+    assert main([command]) == 130
+    assert capsys.readouterr().err == 'Initialization cancelled.\n'
 
 
 def test_cli_cancellation_survives_a_broken_stderr(monkeypatch):
