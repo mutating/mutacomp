@@ -213,7 +213,7 @@ def test_address_cache_ignores_missing_malformed_and_irrelevant_files(tmp_path):
     assert AddressCache(array).preferred(TEST_HOST, 80) is None
 
     filtered = tmp_path / 'filtered.json'
-    filtered.write_text(json.dumps({TEST_HOST + ':80': 1, 'other:80': ALIVE_ADDRESS}), encoding='utf-8')
+    filtered.write_text(json.dumps({TEST_HOST: 1, 'other': ALIVE_ADDRESS}), encoding='utf-8')
     assert AddressCache(filtered).preferred(TEST_HOST, 80) is None
     assert AddressCache(filtered).preferred('other', 80) == ALIVE_ADDRESS
 
@@ -258,10 +258,36 @@ def test_failover_backend_supports_no_timeout_local_binding_and_socket_options(t
         listener.close()
 
 
-def test_failover_backend_reports_a_refused_connection(tmp_path):
-    listener = socket.socket()
-    listener.bind((ALIVE_ADDRESS, 0))
-    port = listener.getsockname()[1]
-    listener.close()
-    with pytest.raises(Exception, match='refused'):
-        FailoverBackend(AddressCache(tmp_path / 'addresses.json')).connect_tcp(ALIVE_ADDRESS, port, timeout=1)
+@pytest.mark.parametrize(('failure', 'message'), [
+    (socket.timeout('timed out'), 'timed out'),
+    (OSError('connection refused'), 'refused'),
+])
+def test_failover_backend_maps_socket_failures(failure, message, tmp_path, monkeypatch):
+    closed = []
+
+    class FailingSocket:
+        def __init__(self, *_args):
+            pass
+
+        def settimeout(self, _timeout):
+            pass
+
+        def bind(self, _address):
+            pass
+
+        def connect(self, _address):
+            raise failure
+
+        def setsockopt(self, *_args):
+            pass
+
+        def close(self):
+            closed.append(True)
+
+    monkeypatch.setattr(addresses_module.socket, 'socket', FailingSocket)
+    backend = FailoverBackend(AddressCache(tmp_path / 'addresses.json'), lambda _host, port: [
+        (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, TEST_HOST, (DEAD_ADDRESS, port)),
+    ])
+    with pytest.raises(Exception, match=message):
+        backend.connect_tcp(TEST_HOST, 80, timeout=1)
+    assert closed == [True]

@@ -36,8 +36,8 @@ class AddressCache:
         self._loaded = False
         self._lock = threading.Lock()
 
-    def _key(self, host: str, port: int) -> str:
-        return host + ':' + str(port)
+    def _key(self, host: str, _port: int) -> str:
+        return host
 
     def _load(self) -> None:
         if self._loaded:
