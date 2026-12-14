@@ -536,6 +536,28 @@ def test_address_cache_does_not_overwrite_a_newer_external_same_host_value(tmp_p
     assert cache.preferred('a') == '198.51.100.9'
 
 
+def test_address_cache_fresh_observation_wins_after_a_stale_load(tmp_path):
+    path = tmp_path / 'addresses.json'
+    path.write_text(json.dumps({'a.example': '203.0.113.1'}), encoding='utf-8')
+    cache = AddressCache(path)
+    assert cache.preferred('a.example') == '203.0.113.1'
+    AddressCache(path).remember('a.example', '203.0.113.2')
+    cache.remember('a.example', '203.0.113.3')
+    assert json.loads(path.read_text(encoding='utf-8')) == {'a.example': '203.0.113.3'}
+    assert cache.preferred('a.example') == '203.0.113.3'
+
+
+def test_address_cache_recreates_a_deleted_file_with_pending_values(tmp_path):
+    path = tmp_path / 'addresses.json'
+    cache = AddressCache(path)
+    cache.remember('a.example', '203.0.113.1')
+    cache.remember('a.example', '203.0.113.2', persist=False)
+    path.unlink()
+    cache.flush()
+    assert json.loads(path.read_text(encoding='utf-8')) == {'a.example': '203.0.113.2'}
+    assert cache.preferred('a.example') == '203.0.113.2'
+
+
 def test_address_cache_persists_pending_hosts_on_a_same_address_retry(tmp_path, monkeypatch):
     path = tmp_path / 'addresses.json'
     path.write_text(json.dumps({'a': '192.0.2.1', 'b': '192.0.2.2'}), encoding='utf-8')
@@ -778,6 +800,35 @@ def test_transport_replaces_its_process_before_the_first_close(tmp_path, monkeyp
     assert transport._transports == {}
     assert transport._failed == set()
     assert transport._resolved == {}
+
+
+def test_transport_closes_inherited_pool_sockets_after_a_fork(tmp_path, monkeypatch):
+    transport = AddressTransport(AddressCache(tmp_path / 'addresses.json'), lambda _host, _port: records(80))
+    closed = []
+
+    class Stream:
+        def close(self):
+            closed.append('closed')
+
+    class Connection:
+        _network_stream = Stream()
+
+    class EmptyConnection:
+        _network_stream = None
+
+    class Pool:
+        def __init__(self):
+            self._connections = [Connection(), EmptyConnection()]
+
+    inherited = FakeTransport(None, [], 'inherited')
+    inherited._pool = Pool()
+    transport._transports['inherited'] = inherited
+    transport._lock.acquire()
+    original_pid = os.getpid()
+    monkeypatch.setattr(addresses_module.os, 'getpid', lambda: original_pid + 1)
+    transport._ensure_process()
+    assert closed == ['closed']
+    assert transport._transports == {}
 
 
 def test_address_cache_handles_lock_and_parent_failures(tmp_path, monkeypatch):

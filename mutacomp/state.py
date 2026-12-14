@@ -16,6 +16,32 @@ def _walk_error(error: OSError) -> NoReturn:
     raise error
 
 
+def _actual_name(parent: Path, name: str) -> Path:
+    try:
+        entries = [entry.name for entry in os.scandir(parent)]
+    except OSError:
+        return parent / name
+    if name in entries:
+        return parent / name
+    matches = [entry for entry in entries if entry.casefold() == name.casefold()]
+    return parent / matches[0] if len(matches) == 1 else parent / name
+
+
+def _relative_to_root(root: Path, target: Path) -> Optional[Path]:
+    current = target
+    names: List[str] = []
+    while not current.samefile(root):
+        parent = current.parent
+        if parent == current:
+            return None
+        names.append(current.name)
+        current = parent
+    relative = root
+    for name in reversed(names):
+        relative = _actual_name(relative, name)
+    return relative
+
+
 def read_state(path: Path, exclude: Optional[List[str]], limit: int) -> bytes:
     spec = GitIgnoreSpec.from_lines(exclude or [])
     buffer = BytesIO()
@@ -24,9 +50,10 @@ def read_state(path: Path, exclude: Optional[List[str]], limit: int) -> bytes:
         if info.issym():
             item = root / info.name
             target = item.resolve(strict=True)
-            if os.path.commonpath((str(root), str(target))) != str(root):
+            relative = _relative_to_root(root, target)
+            if relative is None:
                 raise StateError('A state symlink points outside the source tree.')
-            info.linkname = os.path.relpath(target, item.parent).replace(os.sep, '/')
+            info.linkname = os.path.relpath(relative, item.parent).replace(os.sep, '/')
         return info
 
     try:

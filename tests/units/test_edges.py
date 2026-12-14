@@ -32,6 +32,7 @@ from mutacomp.errors import (
     ProtocolError,
     StateError,
 )
+from mutacomp.state import _actual_name, _relative_to_root
 from tests.units.test_execution import result
 
 
@@ -92,6 +93,46 @@ def test_internal_symlinks_remain_portable(tmp_path, absolute, nested, target_ki
         if target_kind == 'directory':
             names.add('target/data')
         assert set(archive.getnames()) == names
+
+
+def test_symlink_component_names_use_the_on_disk_case(tmp_path):
+    """A case-variant internal link must stay inside and get portable casing."""
+    probe = tmp_path / 'case-probe'
+    probe.write_text('probe')
+    if not (tmp_path / 'CASE-PROBE').exists():
+        pytest.skip('A case-insensitive filesystem is required')
+    root = tmp_path / 'CaseRoot'
+    target = root / 'Target.txt'
+    directory = root / 'Sub'
+    directory.mkdir(parents=True)
+    target.write_text('payload')
+    try:
+        (directory / 'link').symlink_to(str(target).swapcase())
+    except OSError:
+        pytest.skip('Symlink privileges unavailable')
+    with open_tar(fileobj=BytesIO(MutacompManager(root).read())) as archive:
+        link = archive.getmember('Sub/link')
+        assert link.issym()
+        assert link.linkname == '../Target.txt'
+
+
+def test_symlink_component_lookup_is_case_insensitive_and_best_effort(tmp_path, monkeypatch):
+    target = tmp_path / 'Target.txt'
+    target.write_text('payload')
+    assert _actual_name(tmp_path, 'Target.txt') == target
+    assert _actual_name(tmp_path, 'TARGET.TXT') == target
+    assert _actual_name(tmp_path, 'Missing.txt') == tmp_path / 'Missing.txt'
+    monkeypatch.setattr(os, 'scandir', lambda _path: (_ for _ in ()).throw(PermissionError('denied')))
+    assert _actual_name(tmp_path, 'TARGET.TXT') == tmp_path / 'TARGET.TXT'
+
+
+def test_relative_target_distinguishes_inside_and_outside(tmp_path):
+    root = tmp_path / 'root'
+    target = root / 'nested' / 'target'
+    target.parent.mkdir(parents=True)
+    target.write_text('payload')
+    assert _relative_to_root(root, target) == target
+    assert _relative_to_root(root, tmp_path) is None
 
 
 @pytest.mark.parametrize('mode', ['file', 'header', 'padding'])

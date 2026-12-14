@@ -202,6 +202,25 @@ def test_cli_status_subprocess(cli_environment, token, expected, word, entrypoin
         assert (Path(cli_environment['HOME']) / '.cache' / 'mutacomp' / 'addresses.json').exists()
 
 
+def test_cli_help_survives_a_descriptor_closed_after_startup(cli_environment):
+    """Silencing must keep a reused /dev/null descriptor open for interpreter shutdown."""
+    code = (
+        "import os, sys\n"
+        "os.close(1)\n"
+        "from mutacomp.cli import main\n"
+        "sys.exit(main(['--help']))\n"
+    )
+    process = subprocess.run(
+        [sys.executable, '-c', code], env=cli_environment,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15, check=False,
+    )
+    assert process.returncode == 0, process.stderr
+    assert 'Exception ignored' not in process.stderr
+    assert 'BrokenPipeError' not in process.stderr
+    assert 'OSError' not in process.stderr
+    assert 'Traceback' not in process.stderr
+
+
 def test_cli_help_survives_a_closed_output_pipe(cli_environment, tmp_path):
     """A broken stdout pipe must not print shutdown noise or exit with status 120."""
     signal = tmp_path / 'start'

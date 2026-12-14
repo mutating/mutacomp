@@ -156,6 +156,15 @@ def test_stream_write_silences_a_broken_pipe(monkeypatch):
     assert len(calls) == 1
 
 
+def test_stream_silencing_keeps_a_reused_descriptor_open(monkeypatch):
+    calls = []
+    monkeypatch.setattr(streams_module.os, 'open', lambda *_args, **_kwargs: 7)
+    monkeypatch.setattr(streams_module.os, 'dup2', lambda *_args: calls.append('dup2'))
+    monkeypatch.setattr(streams_module.os, 'close', lambda _descriptor: calls.append('close'))
+    streams_module._silence(SimpleNamespace(fileno=lambda: 7))
+    assert calls == []
+
+
 def test_stream_silencing_replaces_a_broken_descriptor(monkeypatch):
     read_descriptor, write_descriptor = os.pipe()
     stream = os.fdopen(write_descriptor, 'w')

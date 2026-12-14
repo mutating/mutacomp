@@ -11,12 +11,13 @@ def _silence(stream: object) -> None:
         replacement = os.open(os.devnull, os.O_WRONLY)
     except (AttributeError, OSError, TypeError, ValueError):
         return
-    try:
-        with suppress(OSError):
-            os.dup2(replacement, descriptor)
-    finally:
-        with suppress(OSError):
-            os.close(replacement)
+    if replacement != descriptor:
+        try:
+            with suppress(OSError):
+                os.dup2(replacement, descriptor)
+        finally:
+            with suppress(OSError):
+                os.close(replacement)
 
 
 def write(stream: object, text: str) -> bool:

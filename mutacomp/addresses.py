@@ -107,9 +107,7 @@ class AddressCache:
     def __init__(self, path: Optional[Path] = None) -> None:
         self.path = path
         self._preferred: Dict[str, str] = {}
-        self._disk: Dict[str, str] = {}
         self._dirty: Dict[str, DirtyEntry] = {}
-        self._loaded = False
         self._lock = threading.Lock()
         self._pid = os.getpid()
 
@@ -143,7 +141,7 @@ class AddressCache:
     def _merge(self, current: Dict[str, str]) -> Dict[str, str]:
         merged = dict(current)
         for host, (base, value) in list(self._dirty.items()):
-            if base is _UNKNOWN or current.get(host) == base:
+            if base is _UNKNOWN or host not in current or current.get(host) == base:
                 merged[host] = value
             else:
                 # Another process changed this host after our failed save.
@@ -157,8 +155,6 @@ class AddressCache:
             if path is not None:
                 readable, current = self._read(path)
                 if readable:
-                    self._disk = dict(current)
-                    self._loaded = True
                     self._preferred = self._merge(current)
             return self._preferred.get(host)
 
@@ -242,12 +238,12 @@ class AddressCache:
             readable, current = self._read(path)
             if not readable:
                 return
-            self._disk = dict(current)
-            self._loaded = True
             merged = self._merge(current)
             self._preferred = merged
+            if merged == current:
+                self._dirty.clear()
+                return
             if self._save(path, merged):
-                self._disk = merged
                 self._dirty.clear()
         finally:
             self._release_lock(descriptor, lock_path)
@@ -259,15 +255,12 @@ class AddressCache:
             if path is None:
                 self._preferred[host] = address
                 return
-            if not self._loaded:
-                readable, current = self._read(path)
-                if readable:
-                    self._disk = current
-                    self._loaded = True
-            base: object = self._disk.get(host) if self._loaded else _UNKNOWN
             previous = self._dirty.get(host)
             if previous is not None:
                 base = previous[0]
+            else:
+                readable, current = self._read(path)
+                base = current.get(host) if readable else _UNKNOWN
             self._dirty[host] = (base, address)
             self._preferred[host] = address
             if persist:
@@ -369,7 +362,16 @@ class AddressTransport(httpx.BaseTransport):
             # Pools and mutexes inherited across fork belong to the parent process.
             self._pid = pid
             self._lock = threading.Lock()
+            transports = self._transports
             self._transports = {}
+            for transport in transports.values():
+                pool = cast(Optional[object], getattr(transport, '_pool', None))
+                connections = cast(Iterable[object], getattr(pool, '_connections', ()))
+                for connection in list(connections):
+                    stream = cast(Optional[SyncStream], getattr(connection, '_network_stream', None))
+                    if stream is not None:
+                        with suppress(Exception):
+                            stream.close()
             self._failed = set()
             self._resolved = {}
 
