@@ -12,8 +12,10 @@ import httpx
 import keyring
 import pytest
 
+import mutacomp.api as api_module
 import mutacomp.auth
 from mutacomp import MutacompManager, Settings
+from mutacomp.addresses import AddressCache
 
 
 @pytest.fixture
@@ -38,6 +40,7 @@ def clean_environment(tmp_path, monkeypatch):
     if os.environ.get('COVERAGE_PROCESS_START'):
         monkeypatch.setenv('COVERAGE_FILE', str(Path(__file__).resolve().parents[1] / '.coverage'))
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(api_module, '_default_cache', AddressCache())
     values, reads, writes = {}, [], []
 
     def get(service, username):

@@ -1678,8 +1678,8 @@ def test_active_read_can_use_already_known_server_clock_to_keep_newer_lease(conf
         assert first_renewal.wait(2)
         if elapsed() < 8:
             virtual.sleep(8 - elapsed())
-            # Another client renews before the current lease expires.
-            expiry = now() + timedelta(seconds=10)
+        # Another client renews before the current lease expires, even if this read was delayed.
+        expiry = now() + timedelta(seconds=10)
         return httpx.Response(200, headers=headers() if get_has_date else {}, json=state())
 
     def renew(_request):

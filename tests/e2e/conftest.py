@@ -249,4 +249,5 @@ def cli_environment(mock_api, tmp_path):
         **os.environ, 'PYTHONPATH': str(root), 'PYTHON_KEYRING_BACKEND': 'tests.keyring_backend.FileKeyring',
         'MUTACOMP_TEST_KEYRING': str(tmp_path / 'test-vault.json'), 'MUTACOMP_API_URL': mock_api.url,
         'MUTACOMP_POLL_INTERVAL': '0.01', 'MUTACOMP_RETRY_BACKOFF': '0.0',
+        'HOME': str(tmp_path), 'USERPROFILE': str(tmp_path),
     }

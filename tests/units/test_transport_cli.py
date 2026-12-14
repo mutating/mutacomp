@@ -3,12 +3,13 @@
 import hashlib
 import json
 import time
+from contextlib import closing
 from types import SimpleNamespace
 
 import httpx
 import pytest
 
-from mutacomp import MutacompManager, api as api_module
+from mutacomp import MutacompManager, Settings, api as api_module
 from mutacomp.cli import main
 from mutacomp.errors import (
     APIError,
@@ -152,6 +153,33 @@ def test_stream_response_has_a_total_read_budget(dribble, configured, api_stub, 
     api_stub.routes['GET', '/v1/auth/check'] = lambda _request: httpx.Response(200, stream=byte_stream(delayed()))
     with pytest.raises(ServerUnavailableError):
         configured.get(b'state')
+
+
+def test_response_body_budget_covers_a_delayed_eof(configured, api_stub, monkeypatch, byte_stream):
+    clock = [time.perf_counter()]
+    monkeypatch.setattr(api_module, 'time', SimpleNamespace(perf_counter=lambda: clock[0], sleep=lambda _delay: None))
+    body = b'{"valid":true,"scopes":["read","execute"]}'
+
+    def delayed():
+        yield body
+        clock[0] += 0.02
+
+    configured.settings.request_timeout = 0.01
+    configured.settings.retry_attempts = 1
+    api_stub.routes['GET', '/v1/auth/check'] = lambda _request: httpx.Response(200, stream=byte_stream(delayed()))
+    with pytest.raises(ServerUnavailableError):
+        configured.get(b'state')
+
+
+def test_response_body_budget_starts_after_headers(api_stub, monkeypatch):
+    """A slow connection or header phase does not consume the response body budget."""
+    ticks = iter((0.0, 0.09, 0.11))
+    monkeypatch.setattr(api_module, 'time', SimpleNamespace(perf_counter=lambda: next(ticks, 0.11), sleep=lambda _delay: None))
+    api_stub.routes['GET', '/v1/auth/check'] = lambda _request: httpx.Response(
+        200, json={'valid': True, 'scopes': ['read', 'execute']},
+    )
+    with closing(api_module.API(Settings(request_timeout=0.1, retry_attempts=1), 'valid-token')) as api:
+        api.check()
 
 
 @pytest.mark.parametrize(('status', 'expected'), [

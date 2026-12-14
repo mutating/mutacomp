@@ -353,6 +353,8 @@ class API:
             data.extend(chunk)
             if len(data) > limit:
                 raise ProtocolError('The API response exceeds the configured size limit.')
+        if time.perf_counter() - receipt.headers_at > self.settings.request_timeout:
+            raise ServerUnavailableError('The API response exceeded its time budget.', idempotency_key=key)
         return replace(receipt, content=bytes(data), received_at=time.perf_counter())
 
     def _conflict_detail(self, response: httpx.Response, receipt: Reply, details: Tuple[str, ...]) -> Optional[str]:

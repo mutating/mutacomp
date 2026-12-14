@@ -117,4 +117,4 @@ jobs:
         cp -R tests "$RUNNER_TEMP/mutacomp-wheel-tests/tests"
         cd "$RUNNER_TEMP/mutacomp-wheel-tests"
         unset PYTHONPATH
-        "$RUNNER_TEMP/mutacomp-wheel/bin/python" -m pytest tests/e2e
+        "$RUNNER_TEMP/mutacomp-wheel/bin/python" -m pytest tests/e2e tests/units/test_dns_failover.py
