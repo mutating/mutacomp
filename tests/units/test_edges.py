@@ -2,6 +2,7 @@
 
 import gc
 import hashlib
+import json
 import os
 import stat
 import threading
@@ -187,6 +188,9 @@ def test_case_insensitive_probe_is_best_effort(monkeypatch):
     assert _case_insensitive(Path('/123')) is (os.name == 'nt')
     original_exists = Path.exists
     monkeypatch.setattr(Path, 'exists', lambda _self: (_ for _ in ()).throw(OSError('unavailable')))
+    assert not _case_insensitive(Path('/unlikely-case-probe'))
+    monkeypatch.setattr(Path, 'exists', lambda _self: True)
+    monkeypatch.setattr(Path, 'samefile', lambda _self, _other: False)
     assert not _case_insensitive(Path('/unlikely-case-probe'))
     monkeypatch.setattr(Path, 'exists', original_exists)
 
@@ -402,6 +406,16 @@ def test_a_fresh_date_after_a_stale_renewal_keeps_the_earlier_event_bound(anothe
     assert reply.event_observed_by(event.isoformat(), clock) == pytest.approx(131.67)
 
 
+def test_exact_explicit_state_is_uploaded(configured, api_stub):
+    configured.settings.max_artifact_bytes = 3
+    isolate = configured.get(b'abc')
+    try:
+        upload = next(request for request in api_stub.requests if request.url.path == '/v1/artifacts')
+        assert upload.content == b'abc'
+    finally:
+        isolate.kill()
+
+
 @pytest.mark.parametrize('command', ['', ' ', 'x\0y', pytest.param('x' * 65537, id='too-long'), None])
 def test_invalid_command_does_not_contact_command_api(command, configured, api_stub):
     """Reject invalid commands without overflowing Windows environment limits in pytest metadata."""
@@ -410,6 +424,14 @@ def test_invalid_command_does_not_contact_command_api(command, configured, api_s
         with pytest.raises(ValueError, match='Command must'):
             isolate.run(command)
         assert len(api_stub.requests) == count
+
+
+def test_command_at_exact_length_limit_is_accepted(configured, api_stub):
+    command = 'x' * 65536
+    with configured.scope as isolate:
+        assert isolate.run(command).success
+    submitted = [json.loads(request.content)['command'] for request in api_stub.requests if request.url.path.endswith('/commands')]
+    assert submitted == [command]
 
 
 @pytest.mark.parametrize('body', [[], [{}, {}], [{'id': 'bad'}], [{'id': None}], [{'status': 'running', 'result': {}}]])

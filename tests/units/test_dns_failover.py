@@ -1241,10 +1241,12 @@ def test_deadline_stream_bounds_header_reads_after_the_request_write(monkeypatch
 
     stream = addresses_module._DeadlineStream(Inner())
     stream.write(b'GET / HTTP/1.1\r\n\r\n', 1.0)
-    clock[0] = 10.4
-    assert stream.read(4, 1.0) == b'header'
-    assert calls[-1] == ('read', 4, pytest.approx(0.6))
+    clock[0] = 10.8
+    stream.write(b'body-part', 1.0)
     clock[0] = 11.0
+    assert stream.read(4, 1.0) == b'header'
+    assert calls[-1] == ('read', 4, pytest.approx(0.8))
+    clock[0] = 11.8
     with pytest.raises(httpcore.ReadTimeout):
         stream.read(4, 1.0)
     stream.clear()
@@ -1312,6 +1314,25 @@ def test_result_stream_releases_deadline_and_transport_on_close():
     assert unread_released == [True]
 
 
+def test_result_stream_releases_resources_when_close_raises():
+    class RaisingClose(httpx.SyncByteStream):
+        def close(self):
+            raise RuntimeError('close failed')
+
+    deadline = addresses_module._DeadlineStream(SimpleNamespace())
+    deadline.deadline = 123.0
+    events = []
+    stream = addresses_module._ResultStream(
+        RaisingClose(), lambda answered: events.append(('finish', answered)),
+        deadline_stream=deadline,
+        release_transport=lambda: events.append(('release',)),
+    )
+    with pytest.raises(RuntimeError, match='close failed'):
+        stream.close()
+    assert deadline.deadline is None
+    assert events == [('release',), ('finish', False)]
+
+
 def test_result_stream_clears_deadline_before_returning_connection_to_pool():
     deadline = addresses_module._DeadlineStream(SimpleNamespace())
 
@@ -1333,6 +1354,7 @@ def test_result_stream_clears_deadline_before_returning_connection_to_pool():
 
 def test_result_stream_releases_resources_after_a_body_error():
     closed = []
+    events = []
 
     class Broken(httpx.SyncByteStream):
         def __iter__(self):
@@ -1340,19 +1362,20 @@ def test_result_stream_releases_resources_after_a_body_error():
 
         def close(self):
             closed.append(True)
+            raise RuntimeError('close failed')
 
     deadline = addresses_module._DeadlineStream(SimpleNamespace())
     deadline.deadline = 123.0
-    released = []
     stream = addresses_module._ResultStream(
-        Broken(), None, deadline_stream=deadline,
-        release_transport=lambda: released.append(True),
+        Broken(), lambda answered: events.append(('finish', answered)),
+        deadline_stream=deadline,
+        release_transport=lambda: events.append(('release',)),
     )
     with pytest.raises(httpx.ReadError):
         list(stream)
     assert closed == [True]
     assert deadline.deadline is None
-    assert released == [True]
+    assert events == [('release',), ('finish', False)]
 
 
 def test_transport_rearms_a_preserved_retryable_response_deadline(tmp_path, monkeypatch):
@@ -1412,10 +1435,15 @@ def test_transport_closes_wrapped_response_when_extension_setup_fails(tmp_path, 
 
     first = ExtensionFailTransport(None, attempts, '127.0.0.1')
     monkeypatch.setattr(transport, '_transport', fake_transport({'127.0.0.1': first}))
+    released = []
+    original_release = transport._release_transport
+    monkeypatch.setattr(transport, '_release_transport', lambda key: (released.append(key), original_release(key)))
+    key = transport._transport_key(TEST_HOST, records(80)[0])
     with pytest.raises(RuntimeError, match='extension setup failed'):
         transport.handle_request(httpx.Request('GET', 'http://api.mutacomp.test/v1'))
     assert first.responses[0].is_closed
     assert transport._active_transports == {}
+    assert released == [key]
     transport.close()
 
 

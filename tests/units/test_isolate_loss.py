@@ -113,7 +113,7 @@ def test_non_utf8_command_is_rejected_before_submission(configured, api_stub):
 
 
 @pytest.mark.parametrize(('field', 'value'), [
-    ('cwd', '\ud800'), ('image', '\ud800'), ('env', {'KEY': '\ud800'}),
+    ('cwd', '\ud800'), ('image', '\ud800'), ('env', {'KEY': '\ud800'}), ('env', {'\ud800': 'value'}),
 ])
 def test_non_utf8_settings_are_rejected_before_submission(field, value, configured):
     with configured.scope as isolate:

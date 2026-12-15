@@ -25,7 +25,7 @@ from mutacomp.errors import (
 from mutacomp.models import Status
 
 
-@pytest.mark.parametrize('failure', ['connection', 408, 425, 429, 503])
+@pytest.mark.parametrize('failure', ['connection', 408, 425, 429, 500, 501, 502, 503, 504])
 def test_command_retry_keeps_one_idempotency_key(failure, configured, api_stub):
     """Prevent transient HTTP failures from aborting commands or replaying them with new keys."""
     requests = []

@@ -14,6 +14,7 @@ from throng.errors import ThrongError
 
 import mutacomp.auth
 from mutacomp import MutacompManager, Settings
+from mutacomp.auth import Credentials
 from mutacomp.errors import (
     AuthenticationCancelledError,
     InvalidTokenError,
@@ -31,6 +32,7 @@ def test_settings_defaults_and_skelet_sources(tmp_path, monkeypatch):
     assert issubclass(Settings, Storage)
     defaults = Settings()
     assert (defaults.cpu, defaults.ram, defaults.disk, defaults.command_timeout) == (1.0, 0.5, 1.0, 3600)
+    assert defaults.image == 'ubuntu'
     assert defaults.api_url == 'https://api.mutating.tech/v1'
     assert defaults.ask_for_token is False
     (tmp_path / 'pyproject.toml').write_text('[tool.mutacomp]\ncpu = 2.0\ncommand_timeout = 7200\n')
@@ -46,14 +48,21 @@ def test_settings_defaults_and_skelet_sources(tmp_path, monkeypatch):
 @pytest.mark.parametrize(('field', 'value'), [
     ('cpu', 0.0), ('cpu', float('nan')), ('cpu', 1001.0), ('cpu', 0.0001), ('cpu', True),
     ('ram', -1.0), ('ram', True), ('ram', 2 ** 30 + 1), ('disk', float('inf')), ('disk', True), ('disk', 2 ** 30 + 1),
-    ('command_timeout', 0), ('command_timeout', 86401), ('poll_interval', 0.0), ('poll_interval', True),
+    ('command_timeout', 0), ('command_timeout', 86401), ('command_timeout', True),
+    ('poll_interval', 0.0), ('poll_interval', True),
     ('operation_timeout', -1.0), ('operation_timeout', True), ('cancellation_timeout', True),
     ('renew_interval', True), ('request_timeout', float('inf')), ('request_timeout', True),
-    ('retry_attempts', 0), ('retry_attempts', 11), ('retry_backoff', -1.0), ('retry_backoff', True), ('retry_backoff', 10.0001),
-    ('max_artifact_bytes', 0), ('cwd', '../outside'), ('cwd', '/absolute'),
-    ('env', {'bad=name': 'x'}), ('env', {'A': 1}), ('cwd', 1), ('image', 1),
-    ('api_url', 'file:///tmp/api'), ('api_url', 'http://host:0/v1'),
-    ('api_url', 'https://user:password@example.com/v1'), ('api_url', 'https://host/v1?token=secret'),
+    ('retry_attempts', 0), ('retry_attempts', 11), ('retry_attempts', True),
+    ('retry_backoff', -1.0), ('retry_backoff', True), ('retry_backoff', 10.0001),
+    ('max_artifact_bytes', 0), ('max_artifact_bytes', True),
+    ('cwd', '../outside'), ('cwd', '/absolute'), ('cwd', 'a\\b'), ('cwd', 'a:b'), ('cwd', 'a\0b'), ('cwd', 'a' * 1025),
+    ('env', {'bad=name': 'x'}), ('env', {'A': 1}), ('env', {'': 'value'}), ('env', {'A\0': 'value'}),
+    ('env', {'A': 'x\0y'}), ('env', {'K' * 201: 'value'}), ('env', {'K': 'v' * 8193}),
+    ('env', {f'K{index}': 'value' for index in range(101)}),
+    ('cwd', 1), ('image', 1), ('image', '   '), ('image', 'x' * 301),
+    ('api_url', 'file:///tmp/api'), ('api_url', 'http://host:0/v1'), ('api_url', 'https:///v1'),
+    ('api_url', 'https://api.invalid/a b/v1'), ('api_url', 'https://user:password@example.com/v1'),
+    ('api_url', 'https://host/v1?token=secret'),
 ])
 def test_settings_reject_invalid_values(field, value):
     """Reject values before they produce invalid requests or unbounded waits."""
@@ -66,9 +75,11 @@ def test_settings_accept_valid_boundaries():
         'cpu': 1000.0, 'ram': 1 / 1024 ** 3, 'disk': 2 ** 30, 'command_timeout': 86400,
         'request_timeout': 86400, 'poll_interval': 86400, 'operation_timeout': 86400,
         'cancellation_timeout': 86400, 'renew_interval': 86400, 'retry_attempts': 10, 'retry_backoff': 10.0,
+        'image': 'x' * 300, 'cwd': 'a' * 1024,
     }
     settings = Settings(**values)
     assert {field: getattr(settings, field) for field in values} == values
+    assert Settings(cpu=0.001).cpu == 0.001
 
 
 def test_settings_assignment_rejects_non_string_environment():
@@ -287,6 +298,21 @@ def test_init_survives_a_broken_stdout(monkeypatch, clean_environment):
     assert clean_environment.writes[-1][2] == 'new-token'
 
 
+def test_keyring_service_normalizes_a_trailing_slash():
+    assert Credentials(Settings(api_url='https://api.example/v1/')).service == 'mutacomp:https://api.example/v1'
+
+
+def test_auth_check_accepts_additional_permissions(configured, api_stub):
+    api_stub.routes['GET', '/v1/auth/check'] = lambda _request: httpx.Response(
+        200, json={'valid': True, 'scopes': ['admin', 'read', 'execute']},
+    )
+    isolate = configured.get(b'state')
+    try:
+        assert api_stub.isolate_id in isolate.get_id()
+    finally:
+        isolate.kill()
+
+
 @pytest.mark.parametrize('failure', ['network', 'unavailable', 'malformed', 'wrong_scopes', 'deep_json', 'interrupted'])
 @pytest.mark.usefixtures('terminal')
 def test_init_does_not_save_or_thank_on_unconfirmed_validation(failure, api_stub, monkeypatch, clean_environment, capsys):
@@ -329,6 +355,7 @@ def test_status_reports_missing_credentials_without_prompt(api_stub):
     assert not status.token_available
     assert status.token_valid is None
     assert [r.url.path for r in api_stub.requests] == ['/health/ready']
+    assert 'Authorization' not in api_stub.requests[0].headers
     assert len(api_stub.clients) == 1
     assert api_stub.clients[0].is_closed
 

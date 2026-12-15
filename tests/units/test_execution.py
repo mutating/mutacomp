@@ -101,7 +101,7 @@ def test_directory_state_rejects_escaping_links(tmp_path, target, excluded, monk
 
 @pytest.mark.parametrize(('resources', 'expected', 'timeout'), [
     ({}, (1000, 536870912, 1073741824), 3600),
-    ({'cpu': 2.125, 'ram': 0.75, 'disk': 2.5}, (2125, 805306368, 2684354560), 3600),
+    ({'cpu': 2.125, 'ram': 0.75, 'disk': 2.5, 'image': 'custom/image:tag'}, (2125, 805306368, 2684354560), 3600),
     ({}, (1000, 536870912, 1073741824), 86400),
 ])
 def test_fixed_runtime_resources_and_command_settings(resources, expected, timeout, configured, api_stub):
@@ -120,7 +120,10 @@ def test_fixed_runtime_resources_and_command_settings(resources, expected, timeo
         body = json.loads(creates[0].content)
         assert (body['os'], body['architecture'], body['runtime']) == ('linux', 'arm64', 'powercell-ubuntu-arm64-v1')
         assert (body['cpu_millis'], body['memory_bytes'], body['disk_bytes']) == expected
+        assert body['image'] == configured.settings.image
         assert body['retry_allowed'] is False
+        upload = next(r for r in api_stub.requests if r.url.path == '/v1/artifacts')
+        assert upload.headers['Content-Type'] == 'application/octet-stream'
         assert 'company_id' not in body
         assert creates[0].headers['Idempotency-Key']
         command = next(r for r in api_stub.requests if r.url.path.endswith('/commands'))
@@ -643,7 +646,11 @@ def test_benchmarks_are_optional_independently_and_fresh(records, benchmark_case
     dates = {'single_core': '2026-10-19T12:30:00.123456Z', 'multi_core': '2026-10-19T12:31:00.654321Z'}
     rows = [{'computer_id': api_stub.computer_id, 'benchmark_name': name,
              'number': scores[name], 'created_at': dates[name], 'benchmarker_version': version} for name in records]
-    api_stub.routes['GET', f'/v1/computers/{api_stub.computer_id}/benchmark-results'] = lambda _request: httpx.Response(200, json=rows)
+    queries = []
+    def benchmark_results(request):
+        queries.append(request.url.params.get('latest_only'))
+        return httpx.Response(200, json=rows)
+    api_stub.routes['GET', f'/v1/computers/{api_stub.computer_id}/benchmark-results'] = benchmark_results
     with configured.scope as isolate:
         metadata = isolate.meta
         assert metadata.id == isolate.get_id()
@@ -662,6 +669,8 @@ def test_benchmarks_are_optional_independently_and_fresh(records, benchmark_case
                 assert value.when == datetime.fromisoformat(dates[name].replace('Z', '+00:00'))
         rows.clear()
         assert isolate.meta.resources.benchmarks.single_core is None
+        assert queries
+        assert set(queries) == {'true'}
 
 
 @pytest.mark.parametrize('bad', ['negative', 'nan', 'true_score', 'false_score', 'version', 'naive_time', 'duplicate', 'mixed_versions'])

@@ -186,7 +186,7 @@ def mock_api(tmp_path):
                 if path.endswith('/benchmark-results'):
                     # Fixtures keep the latest suite separate from older measurements.
                     rows = state.benchmarks
-                    if parse_qs(parsed.query).get('latest_only', ['true'])[0].lower() == 'false':
+                    if parse_qs(parsed.query).get('latest_only') != ['true']:
                         rows = state.benchmark_history + rows
                     return self.respond(state.benchmark_status, rows)
                 return self.respond(404, {'detail': 'Resource not found'})
