@@ -114,8 +114,7 @@ def read_state(path: Path, exclude: Optional[List[str]], limit: int) -> bytes:
                             dirs.remove(name)
                         if not excluded:
                             raise StateError('State contains an unsupported directory junction or reparse point.')
-                        continue
-                    if not excluded:
+                    elif not excluded:
                         if not is_directory and not stat.S_ISREG(kind) and not stat.S_ISLNK(kind):
                             raise StateError('State contains an unsupported special file.')
                         if stat.S_ISREG(kind) and item.stat().st_size + buffer.tell() > limit:
