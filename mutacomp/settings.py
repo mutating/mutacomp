@@ -33,7 +33,9 @@ def _space(value: Number) -> bool:
     return not isinstance(value, bool) and 1 <= value * 1024 ** 3 <= 2 ** 60
 
 
-def _utf8(value: str) -> bool:
+def _utf8(value: object) -> bool:
+    if not isinstance(value, str):
+        return False
     try:
         value.encode('utf-8')
         return True

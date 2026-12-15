@@ -131,6 +131,42 @@ def test_non_utf8_settings_are_rejected_before_submission(field, value, configur
         assert isolate.run('valid').success
 
 
+def test_command_watchdog_honors_deadlines_independently_of_poll_interval(configured, api_stub):
+    configured.settings.poll_interval = 5
+    configured.settings.command_timeout = 1
+    configured.settings.cancellation_timeout = 0.05
+    configured.settings.retry_attempts = 1
+    first = api_stub.isolate_id
+    command_id = api_stub.command_id
+    cancels = []
+
+    def submit(_request):
+        return httpx.Response(202, json={
+            'id': command_id, 'isolate_id': first, 'status': 'queued',
+            'queued_deadline': datetime.now(timezone.utc).isoformat(),
+        })
+
+    def results(_request):
+        return httpx.Response(200, json=[{
+            'id': command_id, 'isolate_id': first, 'status': 'running', 'cancel_reason': None,
+        }])
+
+    def cancel(_request):
+        cancels.append(command_id)
+        return httpx.Response(202, json=[{
+            'id': command_id, 'isolate_id': first, 'status': 'cancel_requested',
+        }])
+
+    api_stub.routes['POST', f'/v1/isolates/{first}/commands'] = submit
+    api_stub.routes['POST', '/v1/commands/results'] = results
+    api_stub.routes['POST', '/v1/commands/cancel'] = cancel
+    started = perf_counter()
+    with configured.scope as isolate, pytest.raises(CancellationTimeoutError):
+        isolate.run('work')
+    assert perf_counter() - started < 2.5
+    assert cancels
+
+
 def test_shared_callback_uncertainty_clears_after_it_finishes():
     callback = _CommandUncertainty(unconfirmed=True)
     first = _CommandUncertainty(callbacks=frozenset((callback,)))

@@ -51,7 +51,8 @@ def test_settings_defaults_and_skelet_sources(tmp_path, monkeypatch):
     ('renew_interval', True), ('request_timeout', float('inf')), ('request_timeout', True),
     ('retry_attempts', 0), ('retry_attempts', 11), ('retry_backoff', -1.0), ('retry_backoff', True), ('retry_backoff', 10.0001),
     ('max_artifact_bytes', 0), ('cwd', '../outside'), ('cwd', '/absolute'),
-    ('env', {'bad=name': 'x'}), ('api_url', 'file:///tmp/api'), ('api_url', 'http://host:0/v1'),
+    ('env', {'bad=name': 'x'}), ('env', {'A': 1}), ('cwd', 1), ('image', 1),
+    ('api_url', 'file:///tmp/api'), ('api_url', 'http://host:0/v1'),
     ('api_url', 'https://user:password@example.com/v1'), ('api_url', 'https://host/v1?token=secret'),
 ])
 def test_settings_reject_invalid_values(field, value):
@@ -68,6 +69,12 @@ def test_settings_accept_valid_boundaries():
     }
     settings = Settings(**values)
     assert {field: getattr(settings, field) for field in values} == values
+
+
+def test_settings_assignment_rejects_non_string_environment():
+    settings = Settings()
+    with pytest.raises((TypeError, ValueError)):
+        settings.env = {'A': 1}
 
 
 def test_manager_construction_and_read_do_not_resolve_credentials(clean_environment, tmp_path, api_stub):

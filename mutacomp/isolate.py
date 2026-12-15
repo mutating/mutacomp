@@ -554,6 +554,7 @@ class _Lease:
     def set_pending(self, pending: Optional[_Pending]) -> None:
         with self.lock:
             self.pending = pending
+            self._schedule_changed.notify()
 
     def observe_command_status(self, pending: _Pending, receipt: _CommandStatus) -> Optional[IsolateLostError]:
         with self.lock:
@@ -1080,8 +1081,11 @@ class _Lease:
             deadlines = [self.renew_at, now + float(self.api.settings.poll_interval)]
             if self.deadline is not None:
                 deadlines.append(self.deadline)
-            if self.pending is not None and self.pending.cancel_deadline is not None and not self.pending.changed.is_set():
-                deadlines.append(self.pending.cancel_deadline)
+            if self.pending is not None:
+                if self.pending.cancel_deadline is None:
+                    deadlines.append(self.pending.deadline)
+                elif not self.pending.changed.is_set():
+                    deadlines.append(self.pending.cancel_deadline)
             self._schedule_changed.wait(max(0.0, min(deadlines) - now))
             return self.stop.is_set()
 
@@ -2184,7 +2188,16 @@ class MutacompIsolate(AbstractIsolate):
                     latest = failure if isinstance(failure, IsolateLostError) else final_failure
                     raise _prefer_new_diagnosis(self._lease.loss, latest)
                 if failure is None:
-                    pending.changed.wait(float(self._api.settings.poll_interval))
+                    poll_interval = float(self._api.settings.poll_interval)
+                    now = time.perf_counter()
+                    wait_for = poll_interval
+                    if pending.cancel_deadline is not None:
+                        wait_for = min(wait_for, max(0.0, pending.cancel_deadline - now))
+                    elif pending.deadline > 0:
+                        wait_for = min(wait_for, max(0.0, pending.deadline - now))
+                    if wait_for <= 0:
+                        wait_for = min(poll_interval, 0.01) if poll_interval > 0 else 0.01
+                    pending.changed.wait(wait_for)
                     continue
                 final_failure = self._reconcile_command(pending, failure)
                 if isinstance(final_failure, IsolateLostError):
