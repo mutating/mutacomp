@@ -43,7 +43,7 @@ class _ResultStream(httpx.SyncByteStream):
     """Mark an address after its response body succeeds or fails."""
 
     def __init__(  # noqa: PLR0913
-        self, stream: httpx.SyncByteStream, finish: Callable[[bool], None],
+        self, stream: httpx.SyncByteStream, finish: Optional[Callable[[bool], None]],
         *, unread_answered: Optional[bool] = False, auto_finish: bool = True,
         deadline_stream: Optional['_DeadlineStream'] = None,
         release_transport: Optional[Callable[[], None]] = None,
@@ -69,7 +69,8 @@ class _ResultStream(httpx.SyncByteStream):
     def _finish(self, answered: bool) -> None:
         if not self.finished:
             self.finished = True
-            self.finish(answered)
+            if self.finish is not None:
+                self.finish(answered)
 
     def __iter__(self) -> Iterator[bytes]:
         self.started = True
@@ -621,11 +622,7 @@ class AddressTransport(httpx.BaseTransport):
                         if last_response is not None:
                             with suppress(Exception):
                                 last_response.close()
-                        response.stream = _ResultStream(
-                            cast(httpx.SyncByteStream, response.stream), lambda _answered: None,
-                            auto_finish=False, deadline_stream=deadline_stream,
-                            release_transport=release_transport,
-                        )
+                        response.stream = _ResultStream(cast(httpx.SyncByteStream, response.stream), None, deadline_stream=deadline_stream, release_transport=release_transport)
                         last_response = response
                         if request.method in SAFE_METHODS:
                             continue
