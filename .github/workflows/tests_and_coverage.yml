@@ -110,6 +110,11 @@ jobs:
         "$RUNNER_TEMP/mutacomp-wheel/bin/python" -m build .
         uv pip install --python "$RUNNER_TEMP/mutacomp-wheel/bin/python" dist/*.whl
 
+    - name: Verify the installed wheel is typed
+      shell: bash
+      run: |
+        "$RUNNER_TEMP/mutacomp-wheel/bin/python" -c "import pathlib, mutacomp; marker = pathlib.Path(mutacomp.__file__).with_name('py.typed'); assert marker.is_file(), marker"
+
     - name: Run e2e against the installed wheel
       shell: bash
       run: |

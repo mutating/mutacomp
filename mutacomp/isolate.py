@@ -2008,6 +2008,7 @@ class MutacompIsolate(AbstractIsolate):
         self._check_before_work()
         if not isinstance(command, str) or not command.strip() or len(command) > 65536 or '\0' in command:
             raise ValueError('Command must be nonempty text of at most 65536 characters without NUL.')
+        command.encode('utf-8')
         if not self._evaluate_token(token):
             skipped = MutacompResult(success=False, killed_by_token=True)
             self._lease.cleanup.results += (skipped,)
@@ -2043,7 +2044,6 @@ class MutacompIsolate(AbstractIsolate):
 
         try:
             try:
-                command.encode('utf-8')
                 reply = self._lease.request('commands', key=uuid4().hex, on_possible_send=record_send, payload={
                     'command': command, 'shell': settings.shell, 'cwd': settings.cwd,
                     'env': settings.env, 'timeout_seconds': settings.command_timeout,

@@ -90,9 +90,14 @@ def tracked_leases(monkeypatch):
 
 
 def test_non_utf8_command_is_rejected_before_submission(configured, api_stub):
-    with configured.scope as isolate, pytest.raises(UnicodeEncodeError):
-        isolate.run('\ud800')
-    assert not any(request.method == 'POST' and request.url.path.endswith('/commands') for request in api_stub.requests)
+    with configured.scope as isolate:
+        with pytest.raises(UnicodeEncodeError):
+            isolate.run('\ud800')
+        assert not isolate._lease.stop.is_set()
+        assert isolate._lease._error is None
+        assert isolate.run('valid').success
+    commands = [request for request in api_stub.requests if request.method == 'POST' and request.url.path.endswith('/commands')]
+    assert [request.content for request in commands] == [b'{"command":"valid","shell":false,"cwd":".","env":{},"timeout_seconds":3600}']
 
 
 def test_shared_callback_uncertainty_clears_after_it_finishes():
@@ -13895,6 +13900,8 @@ def test_retry_checks_whether_a_background_publication_ran(target, outcome, conf
             return httpx.Response(409, json={'detail': 'Pending command quota exceeded'})
         if (isolate_id, command) == (first, 'commit report') and outcome in ('interrupted-422', 'interrupted-503'):
             return httpx.Response(422 if outcome == 'interrupted-422' else 503)
+        if (isolate_id, command) == (first, 'commit report') and outcome == 'interrupted-before-send':
+            raise httpx.ConnectTimeout('The command was not sent.', request=request)
         identifier = str(uuid4())
         operations[identifier] = isolate_id, command, api_stub.isolate_id
         accepted = {'id': identifier, 'queued_deadline': LIVE_EXPIRY}
@@ -14010,7 +14017,7 @@ def test_retry_checks_whether_a_background_publication_ran(target, outcome, conf
         class DiagnosticReportError(RuntimeError):
             def __init__(self, message):
                 def publish():
-                    command = '\ud800' if api_stub.isolate_id == first and outcome in ('encoding-error', 'interrupted-before-send') else 'commit report'
+                    command = '\ud800' if api_stub.isolate_id == first and outcome == 'encoding-error' else 'commit report'
                     if target == 'future':
                         return executor.submit(runner.run, command).result(timeout=2)
                     if outcome == 'completed-during-cancel' and api_stub.isolate_id == first:

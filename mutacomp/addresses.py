@@ -507,14 +507,18 @@ class AddressTransport(httpx.BaseTransport):
             self._failed = {(failed_host, address) for failed_host, address in self._failed if failed_host != host}
         return records
 
+    def _create_transport(self, record: AddressInfo) -> httpx.HTTPTransport:
+        transport = httpx.HTTPTransport(trust_env=False)
+        transport._pool._network_backend = AddressBackend(record)
+        return transport
+
     def _transport(self, record: AddressInfo, host: str) -> httpx.HTTPTransport:
         self._ensure_process()
         key = self._transport_key(host, record)
         with self._lock:
             transport = self._transports.get(key)
             if transport is None:
-                transport = httpx.HTTPTransport(trust_env=False)
-                transport._pool._network_backend = AddressBackend(record)
+                transport = self._create_transport(record)
                 self._transports[key] = transport
             return transport
 
@@ -522,9 +526,14 @@ class AddressTransport(httpx.BaseTransport):
         transport = self._transport(record, host)
         key = self._transport_key(host, record)
         with self._lock:
+            current = self._transports.get(key)
+            if current is None and isinstance(transport, httpx.HTTPTransport):
+                current = self._create_transport(record)
+                self._transports[key] = current
+            selected = current if current is not None else transport
             self._evict_transports.discard(key)
             self._active_transports[key] = self._active_transports.get(key, 0) + 1
-        return transport, key
+        return selected, key
 
     def _release_transport(self, key: str) -> None:
         stale: Optional[httpx.HTTPTransport] = None

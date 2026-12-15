@@ -159,8 +159,9 @@ def test_stream_write_silences_unusable_streams(failure, monkeypatch):
 
 def test_stream_silencing_handles_a_noncallable_descriptor(monkeypatch):
     calls = []
-    monkeypatch.setattr(streams_module, '_silence', calls.append)
+    monkeypatch.setattr(streams_module.os, 'open', lambda *_args, **_kwargs: calls.append('open'))
     streams_module._silence(SimpleNamespace(fileno=None))
+    assert calls == []
 
 
 def test_stream_silencing_keeps_a_reused_descriptor_open(monkeypatch):

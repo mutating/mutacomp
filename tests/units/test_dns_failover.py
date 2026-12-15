@@ -1183,18 +1183,43 @@ def test_response_body_budget_covers_raw_decoder_and_framing(tmp_path, slow_head
 
 
 def test_result_stream_releases_deadline_and_transport_on_close():
+    class Recording(httpx.SyncByteStream):
+        def __init__(self):
+            self.closed = 0
+
+        def __iter__(self):
+            yield b'{}'
+
+        def close(self):
+            self.closed += 1
+
     deadline = addresses_module._DeadlineStream(SimpleNamespace())
     deadline.deadline = 123.0
     released = []
+    recording = Recording()
     stream = addresses_module._ResultStream(
-        httpx.ByteStream(b'{}'), None, deadline_stream=deadline,
+        recording, None, deadline_stream=deadline,
         release_transport=lambda: released.append(True),
     )
     assert list(stream) == [b'{}']
     stream.close()
     stream.close()
+    assert recording.closed >= 1
     assert deadline.deadline is None
     assert released == [True]
+
+    unread_deadline = addresses_module._DeadlineStream(SimpleNamespace())
+    unread_deadline.deadline = 456.0
+    unread_released = []
+    unread_recording = Recording()
+    unread = addresses_module._ResultStream(
+        unread_recording, None, deadline_stream=unread_deadline,
+        release_transport=lambda: unread_released.append(True),
+    )
+    unread.close()
+    assert unread_recording.closed == 1
+    assert unread_deadline.deadline is None
+    assert unread_released == [True]
 
 
 def test_result_stream_releases_resources_after_a_body_error():
@@ -1405,6 +1430,25 @@ def test_transport_caches_an_unread_response_when_its_body_is_skipped(tmp_path, 
     response.close()
     assert transport._failed == set()
     assert cache.preferred(TEST_HOST) == ALIVE_ADDRESS
+    transport.close()
+
+
+def test_transport_acquire_recovers_after_concurrent_eviction(tmp_path, monkeypatch):
+    first = (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, TEST_HOST, ('192.0.2.1', 80))
+    transport = AddressTransport(AddressCache(tmp_path / 'addresses.json'), lambda _host, _port: [first])
+    key = transport._transport_key(TEST_HOST, first)
+    orphan = transport._transport(first, TEST_HOST)
+    transport._transports.pop(key)
+    monkeypatch.setattr(transport, '_transport', lambda _record, _host: orphan)
+    selected, selected_key = transport._acquire_transport(first, TEST_HOST)
+    assert selected_key == key
+    assert selected is not orphan
+    assert transport._transports[key] is selected
+    assert transport._active_transports[key] == 1
+    transport._evict_transports.add(key)
+    transport._release_transport(key)
+    assert transport._active_transports == {}
+    assert key not in transport._transports
     transport.close()
 
 
@@ -1724,6 +1768,7 @@ def test_transport_does_not_cache_non_success_responses(status, tmp_path, monkey
     assert response.status_code == status
     assert cache.preferred(TEST_HOST) is None
     assert transport._failed == set()
+    assert transport._active_transports == {}
     transport.close()
 
 
@@ -2060,9 +2105,11 @@ def test_transport_marks_non_retryable_responses_without_failing_the_address(tmp
     assert response.status_code == 404
     assert transport._failed == set()
     assert cache.preferred(TEST_HOST) is None
+    assert transport._active_transports
     response.close()
     assert transport._failed == set()
     assert cache.preferred(TEST_HOST) is None
+    assert transport._active_transports == {}
     transport.close()
 
 
