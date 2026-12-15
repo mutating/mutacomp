@@ -376,10 +376,12 @@ def test_dns_failover_uses_an_available_first_address(tmp_path, dns, auth_server
     assert cache.preferred(TEST_HOST) == ALIVE_ADDRESS
 
 
-def test_dns_failover_updates_a_stale_cached_address(tmp_path, dns, auth_server):
+def test_dns_failover_updates_a_stale_cached_address(tmp_path, reset_server, auth_server):
     cache = AddressCache(tmp_path / 'addresses.json')
-    cache.remember(TEST_HOST, DEAD_ADDRESS)
-    check(auth_server.port, dns([ALIVE_ADDRESS, DEAD_ADDRESS]).resolve, cache, request_timeout=0.4)
+    cache.remember(TEST_HOST, '203.0.113.9')
+    resolver = lambda _host, _port: records(reset_server.port, auth_server.port)
+    check(auth_server.port, resolver, cache, request_timeout=0.5)
+    assert reset_server.connections == 1
     assert cache.preferred(TEST_HOST) == ALIVE_ADDRESS
 
 
