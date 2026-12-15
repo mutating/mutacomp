@@ -9302,8 +9302,10 @@ def test_expiry_checks_completed_prefix_when_cancel_response_is_uncertain(status
         assert cancelling.wait(3)
         if status_before_result and not terminal_read.is_set():
             return httpx.Response(503)
-        if lost_ack or ack_without_history:
+        if lost_ack:
             assert pending is not None
+            assert pending.cancel_done.wait(3)
+        elif ack_without_history and pending is not None:
             assert pending.cancel_done.wait(3)
         return result(api_stub, terminal_status, stdout='original output', returncode=None if timed_out else 0)
 
