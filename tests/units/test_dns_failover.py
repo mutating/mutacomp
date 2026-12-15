@@ -258,6 +258,54 @@ class SlowHeadersServer:
         self.thread.join(1)
 
 
+class DelayedHeadersBodyServer:
+    """Delay headers, then send the body after a fresh timeout window."""
+
+    def __init__(self) -> None:
+        self.socket = socket.socket()
+        self.socket.bind((ALIVE_ADDRESS, 0))
+        self.socket.listen()
+        self.socket.settimeout(0.1)
+        self.port = self.socket.getsockname()[1]
+        self.closed = threading.Event()
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
+
+    def _serve(self) -> None:
+        while not self.closed.is_set():
+            try:
+                connection, _ = self.socket.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            with connection:
+                connection.settimeout(2)
+                try:
+                    request = b''
+                    while b'\r\n\r\n' not in request:
+                        chunk = connection.recv(4096)
+                        if not chunk:
+                            return
+                        request += chunk
+                    if self.closed.wait(0.2):
+                        return
+                    connection.sendall(
+                        b'HTTP/1.1 200 OK\r\nContent-Length: ' + str(len(AUTH_RESPONSE)).encode('ascii')
+                        + b'\r\nConnection: close\r\n\r\n',
+                    )
+                    if self.closed.wait(0.25):
+                        return
+                    connection.sendall(AUTH_RESPONSE)
+                except OSError:
+                    return
+
+    def close(self) -> None:
+        self.closed.set()
+        self.socket.close()
+        self.thread.join(1)
+
+
 class TLSServer:
     """A local HTTPS server with a certificate for TEST_HOST."""
 
@@ -340,6 +388,15 @@ def reset_server():
 @pytest.fixture
 def slow_headers_server():
     server = SlowHeadersServer()
+    try:
+        yield server
+    finally:
+        server.close()
+
+
+@pytest.fixture
+def delayed_headers_body_server():
+    server = DelayedHeadersBodyServer()
     try:
         yield server
     finally:
@@ -770,6 +827,31 @@ def test_address_cache_survives_an_uninspectable_lock_descriptor(tmp_path):
     assert lock.exists()
 
 
+def test_address_cache_times_out_on_a_persistent_stale_lock_stat_error(tmp_path, monkeypatch):
+    path = tmp_path / 'addresses.json'
+    lock = path.with_name(path.name + '.lock')
+    lock.write_text('stale', encoding='utf-8')
+    old = time.time() - 10
+    os.utime(lock, (old, old))
+    original_stat = Path.stat
+
+    def broken_stat(self, *args, **kwargs):
+        if self == lock:
+            raise FileNotFoundError
+        return original_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'stat', broken_stat)
+    ticks = iter((0.0, 0.5, 2.0))
+    sleeps = []
+    monkeypatch.setattr(addresses_module.time, 'monotonic', lambda: next(ticks, 2.0))
+    monkeypatch.setattr(addresses_module.time, 'sleep', sleeps.append)
+    cache = AddressCache(path)
+    cache.remember(TEST_HOST, ALIVE_ADDRESS)
+    assert sleeps
+    assert cache.preferred(TEST_HOST) == ALIVE_ADDRESS
+    assert lock.read_text(encoding='utf-8') == 'stale'
+
+
 def test_address_cache_does_not_remove_a_new_lock_owner(tmp_path, monkeypatch):
     path = tmp_path / 'addresses.json'
     lock = path.with_name(path.name + '.lock')
@@ -919,6 +1001,29 @@ def test_address_cache_replaces_its_process_after_a_fork(monkeypatch):
     assert cache._lock is lock
     assert lock.acquire(blocking=False)
     lock.release()
+
+
+def test_api_replaces_the_inherited_cookie_jar_after_a_fork(monkeypatch):
+    api = API(Settings(api_url='http://api.mutacomp.test/v1'), 'token', cache=AddressCache())
+    old_cookies = api._client.cookies
+    original_transport = api._client._transport
+    old_cookies.jar._cookies_lock.acquire()
+    try:
+        original_pid = os.getpid()
+        monkeypatch.setattr(api_module.os, 'getpid', lambda: original_pid + 1)
+        api._client._transport = httpx.MockTransport(lambda _request: httpx.Response(200))
+        api.request('GET', 'test', body='skip')
+        assert api._client.cookies is not old_cookies
+        lock = api._client.cookies.jar._cookies_lock
+        assert lock.acquire(blocking=False)
+        lock.release()
+        cookies = api._client.cookies
+        api.request('GET', 'test', body='skip')
+        assert api._client.cookies is cookies
+    finally:
+        api._client._transport = original_transport
+        old_cookies.jar._cookies_lock.release()
+        api.close()
 
 
 def test_transport_replaces_its_process_after_a_fork(tmp_path, monkeypatch):
@@ -1262,6 +1367,27 @@ def test_response_body_budget_covers_raw_decoder_and_framing(tmp_path, slow_head
         check(slow_header_server.port, resolver, cache, request_timeout=0.2)
     assert time.perf_counter() - started < 1.5
     assert cache.preferred(TEST_HOST) is None
+
+
+def test_response_deadline_stream_resolves_real_wrapper_chain():
+    deadline = addresses_module._DeadlineStream(SimpleNamespace())
+    chain = SimpleNamespace(
+        _httpcore_stream=SimpleNamespace(
+            _stream=SimpleNamespace(
+                _connection=SimpleNamespace(_network_stream=deadline),
+            ),
+        ),
+    )
+    assert addresses_module._response_deadline_stream(SimpleNamespace(stream=chain)) is deadline
+    assert addresses_module._response_deadline_stream(SimpleNamespace(stream=deadline)) is deadline
+    assert addresses_module._response_deadline_stream(SimpleNamespace(stream=SimpleNamespace())) is None
+
+
+def test_body_budget_is_rearmed_after_slow_headers(tmp_path, delayed_headers_body_server):
+    cache = AddressCache(tmp_path / 'addresses.json')
+    resolver = lambda _host, _port: records(delayed_headers_body_server.port)
+    check(delayed_headers_body_server.port, resolver, cache, request_timeout=0.4)
+    assert cache.preferred(TEST_HOST) == ALIVE_ADDRESS
 
 
 def test_response_header_budget_is_absolute(tmp_path, slow_headers_server):
@@ -1955,6 +2081,7 @@ def test_transport_clears_failure_after_a_complete_non_success_body(tmp_path, mo
     attempts: List[str] = []
     record = records(80)[0]
     transport._failed.add((TEST_HOST, address_key(record)))
+    monkeypatch.setattr(transport, '_ordered', lambda _host, _port: [record])
     monkeypatch.setattr(transport, '_transport', fake_transport({
         '127.0.0.1': FakeTransport(None, attempts, '127.0.0.1', status=404),
     }))
@@ -2287,6 +2414,25 @@ def test_transport_marks_non_retryable_responses_without_failing_the_address(tmp
     assert transport._failed == set()
     assert cache.preferred(TEST_HOST) is None
     assert transport._active_transports == {}
+    transport.close()
+
+
+def test_transport_clears_only_the_answering_failed_address(tmp_path, monkeypatch):
+    first = (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, TEST_HOST, ('192.0.2.1', 80))
+    second = (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, TEST_HOST, ('192.0.2.2', 80))
+    cache = AddressCache(tmp_path / 'addresses.json')
+    transport = AddressTransport(cache, lambda _host, _port: [first, second])
+    transport._failed.add((TEST_HOST, address_key(second)))
+    attempts: List[str] = []
+    monkeypatch.setattr(transport, '_transport', fake_transport({
+        '192.0.2.1': FakeTransport(httpx.ConnectError('refused'), attempts, '192.0.2.1'),
+        '192.0.2.2': FakeTransport(None, attempts, '192.0.2.2'),
+    }))
+    response = transport.handle_request(httpx.Request('GET', 'http://api.mutacomp.test/v1'))
+    assert response.read() == b'{}'
+    assert attempts == ['192.0.2.1', '192.0.2.2']
+    assert transport._failed == {(TEST_HOST, address_key(first))}
+    assert cache.preferred(TEST_HOST) == '192.0.2.2'
     transport.close()
 
 

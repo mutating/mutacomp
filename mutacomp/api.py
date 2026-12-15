@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 import time
 from contextlib import closing
 from dataclasses import dataclass, replace
@@ -269,11 +270,20 @@ class API:
         self.health_url = urlunsplit((parsed.scheme, parsed.netloc, '/health/ready', '', ''))
         transport = failover_transport(cache if cache is not None else _default_cache, resolver)
         self._client = httpx.Client(timeout=float(settings.request_timeout), follow_redirects=False, trust_env=False, transport=transport)
+        self._pid = os.getpid()
+
+    def _ensure_process(self) -> None:
+        pid = os.getpid()
+        if pid != self._pid:
+            # A forked child cannot safely reuse the cookie jar lock inherited from the parent.
+            self._client.cookies = httpx.Cookies()
+            self._pid = pid
 
     def close(self) -> None:
         self._client.close()
 
     def request(self, method: str, path: str, *, payload: Optional[Dict[str, object]] = None, content: Optional[bytes] = None, key: Optional[str] = None, attempts: Optional[int] = None, raw: bool = False, authenticated: bool = True, isolate_conflict_details: Tuple[str, ...] = (), body: Literal['required', 'optional', 'skip'] = 'required', on_possible_send: Optional[Callable[[Optional[float]], None]] = None) -> Reply:  # noqa: PLR0913, PLR0915
+        self._ensure_process()
         url = self.base_url + '/' + path if authenticated else self.health_url
         headers = {'Authorization': 'Bearer ' + self._credential} if authenticated else {}
         if key is not None:

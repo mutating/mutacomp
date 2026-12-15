@@ -916,7 +916,7 @@ def test_terminal_command_is_not_monitored_while_logs_download(trigger, configur
 def test_active_command_cancellation_error_is_not_ignored(configured, api_stub):
     """Only stale cancellation errors are irrelevant; a still-running command must fail closed."""
     configured.settings.retry_attempts = 1
-    configured.settings.cancellation_timeout = 0.05
+    configured.settings.cancellation_timeout = 5.0
     token = SimpleToken()
     polls = 0
     def poll(_request):

@@ -102,6 +102,9 @@ def test_foreign_process_isolate_operations_and_cleanup_are_local_only(configure
     scope = configured.scope(state=b'state')
     isolate = scope.__enter__()
     path = f'/v1/isolates/{api_stub.isolate_id}'
+    original_api = isolate._api
+    closed = []
+    isolate._api = SimpleNamespace(close=lambda: closed.append('api'))
     isolate._owns_process = lambda: False
     try:
         with pytest.raises(IsolateClosedError):
@@ -115,8 +118,10 @@ def test_foreign_process_isolate_operations_and_cleanup_are_local_only(configure
             lease._pid = original_pid
         isolate.kill()
         scope.__exit__(None, None, None)
+        assert closed
         assert not any(request.method == 'DELETE' and request.url.path == path for request in api_stub.requests)
     finally:
+        isolate._api = original_api
         del isolate._owns_process
         isolate._closed = False
         isolate.kill()
@@ -126,11 +131,16 @@ def test_scope_cleanup_in_a_foreign_process_does_not_delete_the_parent_isolate(c
     scope = configured.scope(state=b'state')
     isolate = scope.__enter__()
     path = f'/v1/isolates/{api_stub.isolate_id}'
+    original_api = isolate._api
+    closed = []
+    isolate._api = SimpleNamespace(close=lambda: closed.append('api'))
     isolate._owns_process = lambda: False
     try:
         scope.__exit__(None, None, None)
+        assert closed == ['api']
         assert not any(request.method == 'DELETE' and request.url.path == path for request in api_stub.requests)
     finally:
+        isolate._api = original_api
         del isolate._owns_process
         isolate._closed = False
         isolate.kill()

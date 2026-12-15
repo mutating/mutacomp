@@ -1738,6 +1738,8 @@ class MutacompIsolate(AbstractIsolate):
     def kill(self) -> None:
         if not self._owns_process():
             self._closed = True
+            with suppress(Exception):
+                self._api.close()
             return
         with self._kill_lock:
             with self._state_lock:

@@ -111,6 +111,18 @@ def test_settings_assignment_rejects_non_string_environment():
         settings.env = {'A': 1}
 
 
+def test_settings_repr_and_errors_hide_sensitive_fields():
+    settings = Settings(api_url='https://secret-host.invalid/v1', env={'SECRET': 'top-secret'})
+    rendered = repr(settings)
+    assert 'api_url=***' in rendered
+    assert 'env=***' in rendered
+    assert 'secret-host' not in rendered
+    assert 'top-secret' not in rendered
+    with pytest.raises(ValueError, match='env') as caught:
+        settings.env = {'SECRET': 'top-secret', 'A': 1}
+    assert 'top-secret' not in str(caught.value)
+
+
 def test_manager_construction_and_read_do_not_resolve_credentials(clean_environment, tmp_path, api_stub):
     """Installing the plugin cannot prevent other throng managers from being constructed."""
     manager = MutacompManager(tmp_path)
@@ -296,23 +308,31 @@ def test_init_reports_a_missing_terminal_stream_as_noninteractive(stream, monkey
     )
     setattr(terminal, stream, None)
     monkeypatch.setattr(mutacomp.auth, 'sys', terminal)
-    with pytest.raises(NonInteractiveError):
+    def forbidden_prompt(_prompt):
+        raise AssertionError('getpass must not be called without a terminal')
+    monkeypatch.setattr(getpass, 'getpass', forbidden_prompt)
+    with pytest.raises(NonInteractiveError, match='A terminal with hidden input is required'):
         MutacompManager().init()
 
 
+@pytest.mark.parametrize('stream', ['stdin', 'stderr'])
 @pytest.mark.parametrize('failure', [AttributeError('detached'), OSError('closed'), TypeError('not callable'), ValueError('closed')])
-def test_init_reports_an_unusable_terminal_as_noninteractive(failure, monkeypatch):
+def test_init_reports_an_unusable_terminal_as_noninteractive(stream, failure, monkeypatch):
     """Terminal probe failures must use the documented non-interactive path."""
     def broken():
         raise failure
 
     terminal = SimpleNamespace(
-        stdin=SimpleNamespace(isatty=broken),
+        stdin=SimpleNamespace(isatty=lambda: True),
         stderr=SimpleNamespace(isatty=lambda: True),
         stdout=SimpleNamespace(write=lambda _value: None),
     )
+    setattr(terminal, stream, SimpleNamespace(isatty=broken))
     monkeypatch.setattr(mutacomp.auth, 'sys', terminal)
-    with pytest.raises(NonInteractiveError):
+    def forbidden_prompt(_prompt):
+        raise AssertionError('getpass must not be called without a terminal')
+    monkeypatch.setattr(getpass, 'getpass', forbidden_prompt)
+    with pytest.raises(NonInteractiveError, match='A terminal with hidden input is required'):
         MutacompManager().init()
 
 
