@@ -14,7 +14,7 @@ from throng.errors import ThrongError
 
 import mutacomp.auth
 from mutacomp import MutacompManager, Settings
-from mutacomp.auth import Credentials
+from mutacomp.auth import Credentials, validate_token
 from mutacomp.errors import (
     AuthenticationCancelledError,
     InvalidTokenError,
@@ -54,15 +54,18 @@ def test_settings_defaults_and_skelet_sources(tmp_path, monkeypatch):
     ('renew_interval', True), ('request_timeout', float('inf')), ('request_timeout', True),
     ('retry_attempts', 0), ('retry_attempts', 11), ('retry_attempts', True),
     ('retry_backoff', -1.0), ('retry_backoff', True), ('retry_backoff', 10.0001),
-    ('max_artifact_bytes', 0), ('max_artifact_bytes', True),
-    ('cwd', '../outside'), ('cwd', '/absolute'), ('cwd', 'a\\b'), ('cwd', 'a:b'), ('cwd', 'a\0b'), ('cwd', 'a' * 1025),
+    ('max_artifact_bytes', 0), ('max_artifact_bytes', -1), ('max_artifact_bytes', True),
+    ('max_response_bytes', 0), ('max_response_bytes', -1), ('max_response_bytes', True),
+    ('ram', 0), ('disk', 0),
+    ('cwd', ''), ('cwd', '../outside'), ('cwd', 'a/../b'), ('cwd', '/absolute'), ('cwd', 'a\\b'), ('cwd', 'a:b'), ('cwd', 'a\0b'), ('cwd', 'a' * 1025),
     ('env', {'bad=name': 'x'}), ('env', {'A': 1}), ('env', {'': 'value'}), ('env', {'A\0': 'value'}),
     ('env', {'A': 'x\0y'}), ('env', {'K' * 201: 'value'}), ('env', {'K': 'v' * 8193}),
     ('env', {f'K{index}': 'value' for index in range(101)}),
     ('cwd', 1), ('image', 1), ('image', '   '), ('image', 'x' * 301),
-    ('api_url', 'file:///tmp/api'), ('api_url', 'http://host:0/v1'), ('api_url', 'https:///v1'),
-    ('api_url', 'https://api.invalid/a b/v1'), ('api_url', 'https://user:password@example.com/v1'),
-    ('api_url', 'https://host/v1?token=secret'),
+    ('api_url', 'file:///tmp/api'), ('api_url', 'ftp://api.invalid/v1'), ('api_url', 'ws://api.invalid/v1'),
+    ('api_url', 'http://host:0/v1'), ('api_url', 'https:///v1'), ('api_url', 'https://api.invalid/a b/v1'),
+    ('api_url', 'https://user@host/v1'), ('api_url', 'https://:pass@host/v1'),
+    ('api_url', 'https://user:password@example.com/v1'), ('api_url', 'https://host/v1?token=secret'),
 ])
 def test_settings_reject_invalid_values(field, value):
     """Reject values before they produce invalid requests or unbounded waits."""
@@ -80,6 +83,12 @@ def test_settings_accept_valid_boundaries():
     settings = Settings(**values)
     assert {field: getattr(settings, field) for field in values} == values
     assert Settings(cpu=0.001).cpu == 0.001
+    env_max = {f'K{index:03d}': 'v' for index in range(100)}
+    assert Settings(env=env_max).env == env_max
+    key_max = {'K' * 200: 'v'}
+    assert Settings(env=key_max).env == key_max
+    value_max = {'K': 'v' * 8192}
+    assert Settings(env=value_max).env == value_max
 
 
 def test_settings_assignment_rejects_non_string_environment():
@@ -98,6 +107,17 @@ def test_manager_construction_and_read_do_not_resolve_credentials(clean_environm
         manager.get(b'state')
     assert isinstance(caught.value, ThrongError)
     assert not api_stub.requests
+
+
+@pytest.mark.parametrize('token', ['!', '~', '!~', 'valid-token'])
+def test_valid_token_printable_ascii_boundaries(token):
+    assert validate_token(token) == token
+
+
+@pytest.mark.parametrize('token', ['\x00', '\x1f', chr(32), chr(127), 'bad\ntoken', ''])
+def test_invalid_token_control_and_whitespace_boundaries(token):
+    with pytest.raises(InvalidTokenError):
+        validate_token(token)
 
 
 @pytest.mark.parametrize('case', [
@@ -388,7 +408,10 @@ def test_status_distinguishes_connectivity_from_server_readiness(configured, api
 @pytest.mark.parametrize('source', ['environment', 'file', 'argument'])
 def test_numeric_settings_accept_integer_and_fractional_values(source, tmp_path, monkeypatch):
     """CPU, GiB resources and intervals accept ordinary integer and fractional numbers."""
-    values = {'cpu': 2, 'ram': 1, 'disk': 3, 'request_timeout': 5, 'renew_interval': 20}
+    values = {
+        'cpu': 2, 'ram': 1.5, 'disk': 3, 'request_timeout': 5, 'poll_interval': 0.25,
+        'operation_timeout': 30.5, 'cancellation_timeout': 5.5, 'renew_interval': 20.5, 'retry_backoff': 0.01,
+    }
     if source == 'environment':
         for name, value in values.items():
             monkeypatch.setenv('MUTACOMP_' + name.upper(), str(value))

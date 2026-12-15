@@ -65,9 +65,10 @@ def test_artifact_upload_is_not_replayed_after_uncertain_response(configured, ap
     assert len(calls) == 1
 
 
-def test_redirects_never_forward_credentials(configured, api_stub):
+@pytest.mark.parametrize('status', [300, 302])
+def test_redirects_never_forward_credentials(status, configured, api_stub):
     """A redirected API cannot redirect the bearer token to another origin."""
-    api_stub.routes['GET', '/v1/auth/check'] = lambda _request: httpx.Response(302, headers={'Location': 'https://other.invalid/steal'})
+    api_stub.routes['GET', '/v1/auth/check'] = lambda _request: httpx.Response(status, headers={'Location': 'https://other.invalid/steal'})
     with pytest.raises(APIError):
         configured.get(b'state')
     assert len(api_stub.requests) == 1
@@ -328,14 +329,20 @@ def test_cli_init_reports_noninteractive_failure_without_traceback(capsys):
     assert 'Traceback' not in error
 
 
-@pytest.mark.parametrize('args', [[], ['unknown'], ['status', '--unknown']])
-def test_cli_invalid_arguments_are_usage_errors(args, capsys):
+@pytest.mark.parametrize(('args', 'detail'), [
+    ([], 'the following arguments are required: command'),
+    (['unknown'], "invalid choice: 'unknown'"),
+    (['status', '--unknown'], 'unrecognized arguments: --unknown'),
+])
+def test_cli_invalid_arguments_are_usage_errors(args, detail, capsys):
     """Only documented subcommands and arguments are accepted."""
     with pytest.raises(SystemExit) as caught:
         main(args)
     assert caught.value.code == 2
     captured = capsys.readouterr()
-    assert captured.err
+    assert 'usage:' in captured.err
+    assert 'mutacomp: error:' in captured.err
+    assert detail in captured.err
     assert not captured.out
 
 
@@ -373,15 +380,19 @@ def test_stream_response_has_a_total_read_budget(dribble, configured, api_stub, 
     monkeypatch.setattr(api_module, 'time', SimpleNamespace(perf_counter=lambda: clock[0], sleep=lambda _delay: None))
     body = b'{"valid":true,"scopes":["read","execute"]}'
     chunks = [body[:12], body[12:24], body[24:]] if dribble else [body]
+    increments = [0.004, 0.008, 0.004] if dribble else [0.02]
+    requested = []
     def delayed():
-        for chunk in chunks:
-            clock[0] += 0.004 if dribble else 0.02
+        for index, chunk in enumerate(chunks):
+            requested.append(index)
+            clock[0] += increments[index]
             yield chunk
     configured.settings.request_timeout = 0.01
     configured.settings.retry_attempts = 1
     api_stub.routes['GET', '/v1/auth/check'] = lambda _request: httpx.Response(200, stream=byte_stream(delayed()))
     with pytest.raises(ServerUnavailableError):
         configured.get(b'state')
+    assert requested == ([0, 1] if dribble else [0])
 
 
 def test_response_body_budget_covers_a_delayed_eof(configured, api_stub, monkeypatch, byte_stream):

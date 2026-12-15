@@ -61,6 +61,7 @@ from mutacomp.errors import (
     _LossEvidence,
 )
 from mutacomp.isolate import MutacompIsolate, _Lease
+from mutacomp.protocol import ISOLATE_LOSS_REASONS, isolate_failure
 from tests.units.test_execution import result
 
 LIVE_EXPIRY = '2099-01-01T00:00:00Z'
@@ -496,6 +497,21 @@ def test_raw_allocation_also_works_without_a_setup_attempt(configured, api_stub)
     finally:
         isolate.kill()
     assert all(client.is_closed for client in api_stub.clients)
+
+
+@pytest.mark.parametrize('reason', sorted(ISOLATE_LOSS_REASONS))
+def test_every_server_loss_reason_maps_to_isolate_lost(reason):
+    loss = isolate_failure(reason)
+    assert type(loss) is IsolateLostError
+    assert reason in str(loss)
+    observation = api_module.isolate_observation(Reply(b'', {}, 0.0, 0.0, 0.0, 0.0), {'status': 'destroyed', 'error': reason})
+    assert type(observation.loss) is IsolateLostError
+    assert reason in str(observation.loss)
+
+
+@pytest.mark.parametrize('reason', [None, 'unknown', 1, {}])
+def test_unknown_or_non_string_loss_reason_is_not_classified(reason):
+    assert isolate_failure(reason) is None
 
 
 @pytest.mark.parametrize(('status', 'reason', 'expected'), [

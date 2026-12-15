@@ -239,6 +239,7 @@ def test_excluded_descendants_of_included_directories_are_not_archived(tmp_path)
     ('2026-12-08T12:00:20.1234567Z', 123456, 12),
     ('2026-12-08T12:00:20.0000001Z', 0, 12),
     ('2026-12-08T12:00:20.123456789+02:00', 123456, 10),
+    ('2026-12-08T04:00:20.123456789-04:00', 123456, 8),
 ])
 def test_api_timestamps_accept_arbitrary_fractional_precision(value, microsecond, hour):
     timestamp = when(value)
@@ -262,13 +263,39 @@ def test_windows_directory_junction_is_rejected_or_excluded(excluded, tmp_path, 
         return info
 
     monkeypatch.setattr(Path, 'lstat', fake_lstat)
+    visited = []
+    original_scandir = os.scandir
+    def recording_scandir(path='.'):
+        visited.append(Path(path))
+        return original_scandir(path)
+    monkeypatch.setattr(os, 'scandir', recording_scandir)
     manager = MutacompManager(root, exclude=['junction/'] if excluded else None)
     if excluded:
         with open_tar(fileobj=BytesIO(manager.read())) as archive:
             assert archive.getnames() == []
+        assert junction not in visited
     else:
         with pytest.raises(StateError, match='junction'):
             manager.read()
+
+
+def test_excluded_directories_are_not_traversed(tmp_path, monkeypatch):
+    root = tmp_path / 'PrunedRoot'
+    ignored = root / 'ignored'
+    keep = root / 'keep'
+    ignored.mkdir(parents=True)
+    keep.mkdir()
+    (ignored / 'secret.txt').write_text('secret')
+    (keep / 'included.txt').write_text('included')
+    visited = []
+    original_scandir = os.scandir
+    def recording_scandir(path='.'):
+        visited.append(Path(path))
+        return original_scandir(path)
+    monkeypatch.setattr(os, 'scandir', recording_scandir)
+    with open_tar(fileobj=BytesIO(MutacompManager(root, exclude=['ignored/']).read())) as archive:
+        assert set(archive.getnames()) == {'keep', 'keep/included.txt'}
+    assert ignored not in visited
 
 
 def test_windows_reparse_entry_reported_as_file_is_rejected(tmp_path, monkeypatch):
