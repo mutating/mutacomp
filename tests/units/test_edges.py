@@ -336,6 +336,22 @@ def test_state_size_limit_includes_archive_overhead(tmp_path, mode):
         MutacompManager(tmp_path, settings=Settings(max_artifact_bytes=128)).read()
 
 
+def test_hardlinked_state_files_are_counted_once(tmp_path):
+    """Hardlinks share one tar payload and must not trigger the artifact cap twice."""
+    first = tmp_path / 'first'
+    second = tmp_path / 'second'
+    first.write_bytes(b'x' * 60000)
+    os.link(first, second)
+    unconstrained = MutacompManager(tmp_path, settings=Settings(max_artifact_bytes=150000)).read()
+    state = MutacompManager(tmp_path, settings=Settings(max_artifact_bytes=len(unconstrained))).read()
+    assert state == unconstrained
+    with open_tar(fileobj=BytesIO(state)) as archive:
+        members = {member.name: member for member in archive.getmembers()}
+    assert members['first'].isreg()
+    assert members['second'].islnk()
+    assert members['second'].linkname == 'first'
+
+
 @pytest.mark.parametrize('native', [False, True])
 def test_special_file_is_not_uploaded(tmp_path, monkeypatch, native):
     """Prevent special files from blocking state reads, including hosts without mkfifo."""

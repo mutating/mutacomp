@@ -2702,6 +2702,31 @@ def test_failure_from_another_isolate_cannot_retry_a_caller_exception(entrypoint
     assert submitted == [(old_id, 'rejected old command'), (new_id, delivered)]
 
 
+def test_setup_wraps_external_errors_despite_an_active_token_callback(configured, api_stub):
+    """An in-flight token poll during setup must not turn an old external failure into unconfirmed work."""
+    with configured.scope(state=b'state') as isolate:
+        step = result(api_stub)
+        error = IsolateLostError('An earlier isolate expired.')
+        cleanup = isolate._lease.cleanup
+        callback = _CommandUncertainty(callback_unconfirmed=None)
+        original_uncertainty = cleanup.uncertainty
+        original_setting_up = isolate._setting_up
+        original_scope = isolate._scope_reports
+        cleanup.uncertainty = _CommandUncertainty(callbacks=frozenset((callback,)))
+        isolate._setting_up = True
+        isolate._scope_reports = None
+        try:
+            with pytest.raises(MutacompError) as caught:
+                isolate._check_chain_interruption((step,), error)
+            assert type(caught.value) is MutacompError
+            assert caught.value.results == (step,)
+            assert caught.value.__cause__ is error
+        finally:
+            cleanup.uncertainty = original_uncertainty
+            isolate._setting_up = original_setting_up
+            isolate._scope_reports = original_scope
+
+
 def test_a_caller_exception_during_allocation_cannot_be_unwrapped_as_current_setup_loss(configured):
     error = InterruptedInstallationError('Failure in a caller-supplied token.')
     error.__cause__ = IsolateLeaseExpiredError('An earlier isolate expired.')

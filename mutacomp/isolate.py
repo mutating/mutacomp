@@ -1697,7 +1697,10 @@ class MutacompIsolate(AbstractIsolate):
 
     def _defer_scope_retry(self) -> bool:
         scope = self._scope_reports
-        return scope is not None and scope.thread is threading.current_thread()
+        if scope is None:
+            # During package or preparation setup the isolate has not been exposed to callbacks yet.
+            return self._setting_up
+        return scope.thread is threading.current_thread()
 
     def _invoke_scope_callback(self, callback: Callable[[], _CallbackValue], commands: _CallbackCommands) -> _CallbackValue:
         scope = self._scope_reports

@@ -6,7 +6,7 @@ import tarfile
 import unicodedata
 from io import BytesIO
 from pathlib import Path
-from typing import List, NoReturn, Optional, cast
+from typing import List, NoReturn, Optional, Set, Tuple, cast
 
 from pathspec import GitIgnoreSpec
 
@@ -103,6 +103,7 @@ def read_state(path: Path, exclude: Optional[List[str]], limit: int) -> bytes:
         root = path.resolve()
         ignore_case = _case_insensitive(root)
         spec = _exclusion_spec(exclude, ignore_case)
+        archived_inodes: Set[Tuple[int, int]] = set()
         with tarfile.open(fileobj=buffer, mode='w') as archive:
             for directory, dirs, files in os.walk(root, followlinks=False, onerror=_walk_error):
                 for name in sorted(dirs + files):
@@ -111,6 +112,7 @@ def read_state(path: Path, exclude: Optional[List[str]], limit: int) -> bytes:
                     info = item.lstat()
                     kind = info.st_mode
                     is_directory = stat.S_ISDIR(kind)
+                    regular = stat.S_ISREG(kind)
                     excluded = _matches(spec, relative, is_directory, ignore_case)
                     if is_directory and _is_windows_reparse_directory(info):
                         if name in dirs:
@@ -118,11 +120,14 @@ def read_state(path: Path, exclude: Optional[List[str]], limit: int) -> bytes:
                         if not excluded:
                             raise StateError('State contains an unsupported directory junction or reparse point.')
                     elif not excluded:
-                        if not is_directory and not stat.S_ISREG(kind) and not stat.S_ISLNK(kind):
+                        if not is_directory and not regular and not stat.S_ISLNK(kind):
                             raise StateError('State contains an unsupported special file.')
-                        if stat.S_ISREG(kind) and item.stat().st_size + buffer.tell() > limit:
+                        linked = regular and info.st_nlink > 1 and (info.st_dev, info.st_ino) in archived_inodes
+                        if regular and not linked and item.stat().st_size + buffer.tell() > limit:
                             raise StateError('Initial state exceeds the configured artifact limit.')
                         archive.add(item, arcname=relative, recursive=False, filter=portable)
+                        if regular and info.st_ino:
+                            archived_inodes.add((info.st_dev, info.st_ino))
                         if buffer.tell() > limit:
                             raise StateError('Initial state exceeds the configured artifact limit.')
                     elif name in dirs:
