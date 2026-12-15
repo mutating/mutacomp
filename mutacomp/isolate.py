@@ -2209,7 +2209,7 @@ class MutacompIsolate(AbstractIsolate):
                     wait_for = poll_interval
                     if pending.cancel_deadline is not None:
                         wait_for = min(wait_for, max(0.0, pending.cancel_deadline - now))
-                    elif pending.deadline > 0:
+                    else:
                         wait_for = min(wait_for, max(0.0, pending.deadline - now))
                     if wait_for <= 0:
                         wait_for = min(poll_interval, 0.01) if poll_interval > 0 else 0.01
