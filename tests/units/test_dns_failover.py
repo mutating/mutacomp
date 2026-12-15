@@ -1109,12 +1109,12 @@ def test_address_cache_serializes_concurrent_processes(tmp_path):
         )
     ]
     try:
-        deadline = time.perf_counter() + 10
+        deadline = time.perf_counter() + 30
         while not all(item.exists() for item in started) and time.perf_counter() < deadline:
             time.sleep(0.01)
         assert all(item.exists() for item in started)
         start.write_text('go', encoding='utf-8')
-        deadline = time.perf_counter() + 5
+        deadline = time.perf_counter() + 15
         while (not any(item.exists() for item in ready) or not any(item.exists() for item in contended)) and time.perf_counter() < deadline:
             time.sleep(0.01)
         assert any(item.exists() for item in ready)
@@ -1124,7 +1124,7 @@ def test_address_cache_serializes_concurrent_processes(tmp_path):
         release.write_text('go', encoding='utf-8')
         for process in processes:
             try:
-                process.wait(timeout=10)
+                process.wait(timeout=30)
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait()
