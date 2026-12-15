@@ -4,6 +4,7 @@ import asyncio
 import gc
 import hashlib
 import json
+import os
 import pickle
 import subprocess
 import sys
@@ -88,6 +89,62 @@ def tracked_leases(monkeypatch):
 
     monkeypatch.setattr(_Lease, 'start', start)
     return leases
+
+
+def test_foreign_process_isolate_operations_and_cleanup_are_local_only(configured, api_stub):
+    scope = configured.scope(state=b'state')
+    isolate = scope.__enter__()
+    path = f'/v1/isolates/{api_stub.isolate_id}'
+    isolate._owns_process = lambda: False
+    try:
+        with pytest.raises(IsolateClosedError):
+            isolate.run('work')
+        lease = isolate._lease
+        original_pid = lease._pid
+        lease._pid = original_pid + 1
+        try:
+            lease.delete()
+        finally:
+            lease._pid = original_pid
+        isolate.kill()
+        scope.__exit__(None, None, None)
+        assert not any(request.method == 'DELETE' and request.url.path == path for request in api_stub.requests)
+    finally:
+        del isolate._owns_process
+        isolate._closed = False
+        isolate.kill()
+
+
+def test_scope_cleanup_in_a_foreign_process_does_not_delete_the_parent_isolate(configured, api_stub):
+    scope = configured.scope(state=b'state')
+    isolate = scope.__enter__()
+    path = f'/v1/isolates/{api_stub.isolate_id}'
+    isolate._owns_process = lambda: False
+    try:
+        scope.__exit__(None, None, None)
+        assert not any(request.method == 'DELETE' and request.url.path == path for request in api_stub.requests)
+    finally:
+        del isolate._owns_process
+        isolate._closed = False
+        isolate.kill()
+
+
+@pytest.mark.skipif(not hasattr(os, 'fork'), reason='fork is required')
+@pytest.mark.filterwarnings('ignore:This process.*:DeprecationWarning')
+def test_forked_child_does_not_delete_the_parent_isolate(configured, api_stub):
+    path = f'/v1/isolates/{api_stub.isolate_id}'
+    with configured.scope as isolate:
+        pid = os.fork()
+        if pid == 0:
+            try:
+                isolate.kill()
+            except BaseException:  # noqa: BLE001 - child reports failure through its exit code.
+                os._exit(2)
+            os._exit(0)
+        _, status = os.waitpid(pid, 0)
+        assert os.WIFEXITED(status)
+        assert os.WEXITSTATUS(status) == 0
+        assert not any(request.method == 'DELETE' and request.url.path == path for request in api_stub.requests)
 
 
 class WatchedToken(SimpleToken):

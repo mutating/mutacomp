@@ -78,7 +78,9 @@ _FRACTION = re.compile(r'\.(\d+)(?=[+-]\d{2}:\d{2}$)')
 
 def when(value: object) -> datetime:
     try:
-        normalized = text(value).replace('Z', '+00:00')
+        normalized = text(value)
+        if normalized.endswith(('Z', 'z')):
+            normalized = normalized[:-1] + '+00:00'
         match = _FRACTION.search(normalized)
         if match is not None:
             digits = cast(str, match.group(1))

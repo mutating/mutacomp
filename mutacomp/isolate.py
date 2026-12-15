@@ -1,6 +1,7 @@
 """Remote command execution with independent lease and cancellation monitoring."""
 
 import builtins
+import os
 import shlex
 import sys
 import threading
@@ -391,7 +392,11 @@ class _Lease:
         self._renewal_done.set()
         self._unconfirmed_renewal_at: Optional[float] = None
         self._schedule_renewal(reply, payload)
+        self._pid = os.getpid()
         self.thread = threading.Thread(target=self._run, name='mutacomp-lease-' + isolate_id, daemon=True)
+
+    def _owns_process(self) -> bool:
+        return os.getpid() == self._pid
 
     def _schedule_renewal(self, reply: Reply, payload: Dict[str, object]) -> None:
         expiry = when(payload.get('expires_at'))
@@ -982,6 +987,8 @@ class _Lease:
             self.thread.join()
 
     def delete(self, *, retry_transient: bool = False) -> None:
+        if not self._owns_process():
+            return
         with self._delete_lock:
             retry = retry_transient and isinstance(self._delete_error, ServerUnavailableError) and self.loss is None
             if retry or (self._delete_error is None and not self.destruction_accepted):
@@ -1515,9 +1522,13 @@ class MutacompIsolate(AbstractIsolate):
         self._id = isolate_id
         self._computer_id = computer_id
         self._lease = lease
+        self._pid = os.getpid()
         self._setting_up = True
         self._setup_results: List[RunResultProtocol] = []
         self._closed = False
+
+    def _owns_process(self) -> bool:
+        return os.getpid() == self._pid and self._lease._owns_process()
 
     def _finish_setup(self) -> None:
         with self._work():
@@ -1583,6 +1594,8 @@ class MutacompIsolate(AbstractIsolate):
         return _WorkScope(self._work_lifetime(read_only=read_only, allow_closed=allow_closed, defer_constructor=defer_constructor))
 
     def _work_lifetime(self, *, read_only: bool, allow_closed: bool, defer_constructor: bool) -> Generator[bool, Optional[BaseException], Optional[_FramedFailure]]:
+        if not self._owns_process():
+            raise IsolateClosedError('The isolate belongs to another process.')
         work = self._callback_work
         depth = work.depth
         scope = self._scope_reports
@@ -1723,6 +1736,9 @@ class MutacompIsolate(AbstractIsolate):
         return IsolateResourcesDescription(shared=True, shared_with=None, internet=True)
 
     def kill(self) -> None:
+        if not self._owns_process():
+            self._closed = True
+            return
         with self._kill_lock:
             with self._state_lock:
                 if self._closed:

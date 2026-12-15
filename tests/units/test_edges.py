@@ -188,6 +188,8 @@ def test_case_insensitive_probe_is_best_effort(monkeypatch):
     assert _case_insensitive(Path('/')) is (os.name == 'nt')
     assert _case_insensitive(Path('/123')) is (os.name == 'nt')
     original_exists = Path.exists
+    monkeypatch.setattr(Path, 'exists', lambda _self: False)
+    assert _case_insensitive(Path('/unlikely-case-probe')) is (os.name == 'nt')
     monkeypatch.setattr(Path, 'exists', lambda _self: (_ for _ in ()).throw(OSError('unavailable')))
     assert not _case_insensitive(Path('/unlikely-case-probe'))
     monkeypatch.setattr(Path, 'exists', lambda _self: True)
@@ -206,6 +208,17 @@ def test_exclusions_match_host_case_aliases(tmp_path):
         names = set(archive.getnames())
     assert ('Secret.txt' not in names) is case_insensitive
     assert 'keep.txt' in names
+
+
+def test_exclusions_match_case_with_a_unicode_root_name(tmp_path):
+    root = tmp_path / '\u0131stanbul'
+    root.mkdir()
+    (root / 'Secret.txt').write_text('secret')
+    (root / 'keep.txt').write_text('keep')
+    if not (root / 'secret.txt').exists():
+        pytest.skip('A case-insensitive filesystem is required')
+    with open_tar(fileobj=BytesIO(MutacompManager(root, exclude=['secret.txt']).read())) as archive:
+        assert set(archive.getnames()) == {'keep.txt'}
 
 
 @pytest.mark.parametrize('pattern', ['Café.txt', 'Cafe\u0301.txt'])
@@ -240,6 +253,8 @@ def test_excluded_descendants_of_included_directories_are_not_archived(tmp_path)
     ('2026-12-08T12:00:20.0000001Z', 0, 12),
     ('2026-12-08T12:00:20.123456789+02:00', 123456, 10),
     ('2026-12-08T04:00:20.123456789-04:00', 123456, 8),
+    ('2026-12-08T12:00:20z', 0, 12),
+    ('2026-12-08T12:00:20.123456789z', 123456, 12),
 ])
 def test_api_timestamps_accept_arbitrary_fractional_precision(value, microsecond, hour):
     timestamp = when(value)

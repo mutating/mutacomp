@@ -56,12 +56,14 @@ def _case_insensitive(root: Path) -> bool:
     for candidate in (root, *root.parents):
         if not candidate.name:
             continue
-        swapped_name = candidate.name.swapcase()
+        swapped_name = ''.join(char.swapcase() if 'a' <= char <= 'z' or 'A' <= char <= 'Z' else char for char in candidate.name)
         if swapped_name == candidate.name:
             continue
         swapped = candidate.with_name(swapped_name)
         try:
-            return swapped.exists() and candidate.samefile(swapped)
+            if not swapped.exists():
+                continue
+            return candidate.samefile(swapped)
         except OSError:
             return False
     return os.name == 'nt'
