@@ -69,6 +69,13 @@ LIVE_EXPIRY = '2099-01-01T00:00:00Z'
 PAST_EXPIRY = '2000-01-01T00:00:00Z'
 SERVER_DATE = 'Tue, 08 Dec 2026 12:00:20 GMT'
 SUBSECOND_EXPIRY = '2026-12-08T12:00:20.800Z'
+EXPECTED_ISOLATE_LOSS_REASONS = (
+    'agent_lease_expired', 'agent_quit', 'agent_restarted', 'battery', 'cancellation_failed',
+    'cancellation_unconfirmed', 'capacity_reduced', 'cleanup_failed', 'cleanup_unconfirmed',
+    'computer_deleted', 'credential_rotated', 'disabled', 'disk_unavailable', 'isolate_lost',
+    'lease_expired', 'logout', 'memory_pressure', 'run_timeout', 'sleep', 'snapshot_timeout',
+    'thermal', 'user_switched',
+)
 
 
 def isolate_payload(api_stub, status='ready', **fields):
@@ -556,7 +563,11 @@ def test_raw_allocation_also_works_without_a_setup_attempt(configured, api_stub)
     assert all(client.is_closed for client in api_stub.clients)
 
 
-@pytest.mark.parametrize('reason', sorted(ISOLATE_LOSS_REASONS))
+def test_isolate_loss_reason_contract_is_complete():
+    assert frozenset(EXPECTED_ISOLATE_LOSS_REASONS) == ISOLATE_LOSS_REASONS
+
+
+@pytest.mark.parametrize('reason', EXPECTED_ISOLATE_LOSS_REASONS)
 def test_every_server_loss_reason_maps_to_isolate_lost(reason):
     loss = isolate_failure(reason)
     assert type(loss) is IsolateLostError

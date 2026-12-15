@@ -35,6 +35,16 @@ def test_settings_defaults_and_skelet_sources(tmp_path, monkeypatch):
     assert defaults.image == 'ubuntu'
     assert defaults.api_url == 'https://api.mutating.tech/v1'
     assert defaults.ask_for_token is False
+    assert defaults.shell is False
+    assert defaults.cwd == '.'
+    assert defaults.env == {}
+    assert (
+        defaults.request_timeout, defaults.poll_interval, defaults.operation_timeout,
+        defaults.cancellation_timeout, defaults.renew_interval, defaults.retry_attempts,
+        defaults.retry_backoff, defaults.max_artifact_bytes, defaults.max_response_bytes,
+    ) == (10.0, 0.2, 300.0, 40.0, 60.0, 3, 0.1, 100 * 1024 ** 2, 16 * 1024 ** 2)
+    assert defaults.api_url == 'https://api.mutating.tech/v1'
+    assert defaults.ask_for_token is False
     (tmp_path / 'pyproject.toml').write_text('[tool.mutacomp]\ncpu = 2.0\ncommand_timeout = 7200\n')
     (tmp_path / 'mutacomp.toml').write_text('cpu = 3.0\n')
     assert Settings().cpu == 3.0
@@ -50,8 +60,11 @@ def test_settings_defaults_and_skelet_sources(tmp_path, monkeypatch):
     ('ram', -1.0), ('ram', True), ('ram', 2 ** 30 + 1), ('disk', float('inf')), ('disk', True), ('disk', 2 ** 30 + 1),
     ('command_timeout', 0), ('command_timeout', 86401), ('command_timeout', True),
     ('poll_interval', 0.0), ('poll_interval', True),
-    ('operation_timeout', -1.0), ('operation_timeout', True), ('cancellation_timeout', True),
-    ('renew_interval', True), ('request_timeout', float('inf')), ('request_timeout', True),
+    ('operation_timeout', -1.0), ('operation_timeout', True), ('operation_timeout', 86400.001),
+    ('cancellation_timeout', True), ('cancellation_timeout', 86400.001),
+    ('renew_interval', True), ('renew_interval', 86400.001),
+    ('request_timeout', float('inf')), ('request_timeout', True), ('request_timeout', 86400.001),
+    ('poll_interval', 86400.001),
     ('retry_attempts', 0), ('retry_attempts', 11), ('retry_attempts', True),
     ('retry_backoff', -1.0), ('retry_backoff', True), ('retry_backoff', 10.0001),
     ('max_artifact_bytes', 0), ('max_artifact_bytes', -1), ('max_artifact_bytes', True),
@@ -83,6 +96,7 @@ def test_settings_accept_valid_boundaries():
     settings = Settings(**values)
     assert {field: getattr(settings, field) for field in values} == values
     assert Settings(cpu=0.001).cpu == 0.001
+    assert Settings(cwd='dir..name').cwd == 'dir..name'
     env_max = {f'K{index:03d}': 'v' for index in range(100)}
     assert Settings(env=env_max).env == env_max
     key_max = {'K' * 200: 'v'}
@@ -197,6 +211,8 @@ def test_init_retries_empty_and_rejected_values_then_saves_once(api_stub, monkey
     assert text.count('Token is empty') == 2
     assert text.count('Thank you') == 1
     assert 'accepted' not in text
+    assert 'already exists' not in text
+    assert 'MUTACOMP_TOKEN keeps priority' not in text
 
 
 @pytest.mark.parametrize('source', ['environment', 'keyring'])
@@ -217,7 +233,9 @@ def test_existing_credential_notice_and_cancellation_leave_secret_intact(source,
     assert not clean_environment.writes
     text = capsys.readouterr().out
     assert source in text
+    assert 'already exists' in text
     assert 'Ctrl+C' in text
+    assert ('MUTACOMP_TOKEN keeps priority' in text) is (source == 'environment')
     assert 'stored-old' not in text
     assert 'environment-old' not in text
 
