@@ -492,6 +492,19 @@ def test_address_cache_retains_loaded_memory_when_a_later_read_fails(tmp_path, m
     assert cache.preferred('a') == '203.0.113.1'
 
 
+def test_address_cache_keeps_unreadable_same_host_observation(tmp_path, monkeypatch):
+    path = tmp_path / 'addresses.json'
+    path.write_text(json.dumps({TEST_HOST: DEAD_ADDRESS}), encoding='utf-8')
+    cache = AddressCache(path)
+    original_read = Path.read_text
+    monkeypatch.setattr(Path, 'read_text', lambda *_args, **_kwargs: (_ for _ in ()).throw(PermissionError('denied')))
+    cache.remember(TEST_HOST, ALIVE_ADDRESS)
+    monkeypatch.setattr(Path, 'read_text', original_read)
+    cache.flush()
+    assert cache.preferred(TEST_HOST) == ALIVE_ADDRESS
+    assert json.loads(path.read_text(encoding='utf-8')) == {TEST_HOST: ALIVE_ADDRESS}
+
+
 def test_address_cache_clears_stale_memory_for_a_missing_file(tmp_path):
     path = tmp_path / 'addresses.json'
     cache = AddressCache(path)
@@ -525,6 +538,21 @@ def test_address_cache_retains_memory_when_a_save_fails(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, 'replace', lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError('read only')))
     cache.remember(TEST_HOST, ALIVE_ADDRESS)
     assert cache.preferred(TEST_HOST) == ALIVE_ADDRESS
+    assert not list(tmp_path.glob('.addresses-*'))
+
+
+def test_address_cache_saves_temporary_files_in_the_cache_directory(tmp_path, monkeypatch):
+    path = tmp_path / 'addresses.json'
+    calls = []
+    original = addresses_module.tempfile.mkstemp
+
+    def spy(*args, **kwargs):
+        calls.append(kwargs.get('dir'))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(addresses_module.tempfile, 'mkstemp', spy)
+    AddressCache(path).remember(TEST_HOST, ALIVE_ADDRESS)
+    assert calls == [str(tmp_path)]
     assert not list(tmp_path.glob('.addresses-*'))
 
 
@@ -843,6 +871,8 @@ def test_transport_replaces_its_process_after_a_fork(tmp_path, monkeypatch):
     transport = AddressTransport(AddressCache(tmp_path / 'addresses.json'), lambda _host, _port: records(80))
     transport._lock.acquire()
     transport._transports['old'] = FakeTransport(None, [], 'old')
+    transport._active_transports['old'] = 1
+    transport._evict_transports.add('old')
     transport._failed.add((TEST_HOST, 'old'))
     transport._resolved[(TEST_HOST, 80)] = records(80)
     transport._resolved[('stale.example', 80)] = records(81)
@@ -850,6 +880,8 @@ def test_transport_replaces_its_process_after_a_fork(tmp_path, monkeypatch):
     monkeypatch.setattr(addresses_module.os, 'getpid', lambda: original_pid + 1)
     assert [record[4][0] for record in transport._ordered(TEST_HOST, 80)] == [ALIVE_ADDRESS]
     assert transport._transports == {}
+    assert transport._active_transports == {}
+    assert transport._evict_transports == set()
     assert transport._failed == set()
     assert ('stale.example', 80) not in transport._resolved
     lock = transport._lock
@@ -891,6 +923,8 @@ def test_transport_replaces_its_process_before_the_first_close(tmp_path, monkeyp
     cache = AddressCache(tmp_path / 'addresses.json')
     transport = AddressTransport(cache, lambda _host, _port: records(80))
     transport._transports['old'] = FakeTransport(None, [], 'old')
+    transport._active_transports['old'] = 1
+    transport._evict_transports.add('old')
     transport._failed.add((TEST_HOST, 'old'))
     transport._resolved[(TEST_HOST, 80)] = records(80)
     transport._lock.acquire()
@@ -900,6 +934,8 @@ def test_transport_replaces_its_process_before_the_first_close(tmp_path, monkeyp
     transport.close()
     assert transport._lock is not old_lock
     assert transport._transports == {}
+    assert transport._active_transports == {}
+    assert transport._evict_transports == set()
     assert transport._failed == set()
     assert transport._resolved == {}
 
@@ -1144,6 +1180,39 @@ def test_response_body_budget_covers_raw_decoder_and_framing(tmp_path, slow_head
         check(slow_header_server.port, resolver, cache, request_timeout=0.2)
     assert time.perf_counter() - started < 1.5
     assert cache.preferred(TEST_HOST) is None
+
+
+def test_result_stream_releases_deadline_and_transport_on_close():
+    deadline = addresses_module._DeadlineStream(SimpleNamespace())
+    deadline.deadline = 123.0
+    released = []
+    stream = addresses_module._ResultStream(
+        httpx.ByteStream(b'{}'), None, deadline_stream=deadline,
+        release_transport=lambda: released.append(True),
+    )
+    assert list(stream) == [b'{}']
+    stream.close()
+    stream.close()
+    assert deadline.deadline is None
+    assert released == [True]
+
+
+def test_result_stream_releases_resources_after_a_body_error():
+    class Broken(httpx.SyncByteStream):
+        def __iter__(self):
+            raise httpx.ReadError('lost body')
+
+    deadline = addresses_module._DeadlineStream(SimpleNamespace())
+    deadline.deadline = 123.0
+    released = []
+    stream = addresses_module._ResultStream(
+        Broken(), None, deadline_stream=deadline,
+        release_transport=lambda: released.append(True),
+    )
+    with pytest.raises(httpx.ReadError):
+        list(stream)
+    assert deadline.deadline is None
+    assert released == [True]
 
 
 def test_address_backend_connects_and_supports_local_options():
@@ -1396,6 +1465,7 @@ def test_transport_reduces_connect_budget_after_an_unsent_failure(failure, tmp_p
     assert first.connect_timeouts == [pytest.approx(0.5)]
     assert second.connect_timeouts == [pytest.approx(0.9)]
     assert request.extensions['timeout'] == {'connect': 1.0}
+    assert transport._active_transports == {}
     transport.close()
 
 

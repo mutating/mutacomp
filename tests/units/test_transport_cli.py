@@ -144,16 +144,23 @@ def test_stream_output_handles_closed_and_broken_streams(monkeypatch):
     streams_module._silence(Descriptor())
 
 
-def test_stream_write_silences_a_broken_pipe(monkeypatch):
+@pytest.mark.parametrize('failure', [BrokenPipeError, OSError, TypeError, ValueError])
+def test_stream_write_silences_unusable_streams(failure, monkeypatch):
     calls = []
     monkeypatch.setattr(streams_module, '_silence', calls.append)
 
     class Broken:
         def write(self, _text):
-            raise BrokenPipeError
+            raise failure
 
     assert not streams_module.write(Broken(), 'ignored')
     assert len(calls) == 1
+
+
+def test_stream_silencing_handles_a_noncallable_descriptor(monkeypatch):
+    calls = []
+    monkeypatch.setattr(streams_module, '_silence', calls.append)
+    streams_module._silence(SimpleNamespace(fileno=None))
 
 
 def test_stream_silencing_keeps_a_reused_descriptor_open(monkeypatch):
@@ -294,11 +301,20 @@ def test_cli_init_reports_noninteractive_failure_without_traceback(capsys):
 
 
 @pytest.mark.parametrize('args', [[], ['unknown'], ['status', '--unknown']])
-def test_cli_invalid_arguments_are_usage_errors(args):
+def test_cli_invalid_arguments_are_usage_errors(args, capsys):
     """Only documented subcommands and arguments are accepted."""
     with pytest.raises(SystemExit) as caught:
         main(args)
     assert caught.value.code == 2
+    captured = capsys.readouterr()
+    assert captured.err
+    assert not captured.out
+
+
+def test_cli_parser_writes_to_the_requested_file():
+    target = io.StringIO()
+    cli_module._Parser()._print_message('message\n', target)
+    assert target.getvalue() == 'message\n'
 
 
 @pytest.mark.parametrize('body', [
