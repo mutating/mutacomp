@@ -1856,11 +1856,20 @@ def test_original_command_read_denial_stops_inferred_expiry_retries(entrypoint, 
     def defer_renewal(lease, reply, payload):
         schedule(lease, reply, payload)
         if lease.isolate_id == first:
-            lease.renew_at = lease.deadline + 1
+            lease.deadline = None
+            lease.renew_at = float('inf')
+
+    def expire_lease():
+        lease = tracked_leases[0]
+        if not lease.stop.is_set():
+            loss = IsolateLeaseExpiredError('The isolate lease expired without renewal.')
+            loss._evidence = _LossEvidence.LEASE_DEADLINE
+            lease.fail(loss, from_worker=True)
+        assert lease.stop.wait(2)
 
     def wait_after_prefix(isolate):
         if isolate._id == first and isolate._lease.cleanup.results:
-            assert tracked_leases[0].stop.wait(2)
+            expire_lease()
         preflight(isolate)
 
     def allocate(_request):
@@ -1874,7 +1883,7 @@ def test_original_command_read_denial_stops_inferred_expiry_retries(entrypoint, 
             return result(api_stub, 'timed_out', returncode=None, stdout='saved output')
         if api_stub.isolate_id == replacement or entrypoint == 'chain' or (recovers and retired.is_set()):
             return result(api_stub, stdout='saved output' if api_stub.isolate_id == first else 'replacement output')
-        assert tracked_leases[0].stop.wait(2)
+        expire_lease()
         denied = expected in (PermissionDeniedError, InvalidTokenError)
         return httpx.Response(404 if in_denial_phase() and (denied or recovers) else 503)
 
