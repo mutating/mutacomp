@@ -19,9 +19,10 @@ from uuid import uuid4
 
 import httpx
 import pytest
-from cantok import SimpleToken
+from cantok import ConditionToken, SimpleToken
 from throng.errors import InfrastructureError, InterruptedInstallationError
 
+import mutacomp.api as api_module
 from mutacomp import MutacompManager, Settings
 from mutacomp.api import API, Reply, ServerClock
 from mutacomp.errors import (
@@ -184,18 +185,46 @@ def test_exclusions_normalize_case_and_unicode():
     assert _matches(decomposed, 'Cafe\u0301.txt', False, False)
 
 
-def test_case_insensitive_probe_is_best_effort(monkeypatch):
-    assert _case_insensitive(Path('/')) is (os.name == 'nt')
-    assert _case_insensitive(Path('/123')) is (os.name == 'nt')
-    original_exists = Path.exists
-    monkeypatch.setattr(Path, 'exists', lambda _self: False)
-    assert _case_insensitive(Path('/unlikely-case-probe')) is (os.name == 'nt')
-    monkeypatch.setattr(Path, 'exists', lambda _self: (_ for _ in ()).throw(OSError('unavailable')))
-    assert not _case_insensitive(Path('/unlikely-case-probe'))
-    monkeypatch.setattr(Path, 'exists', lambda _self: True)
-    monkeypatch.setattr(Path, 'samefile', lambda _self, _other: False)
-    assert not _case_insensitive(Path('/unlikely-case-probe'))
-    monkeypatch.setattr(Path, 'exists', original_exists)
+def test_case_insensitive_probe_is_best_effort(tmp_path, monkeypatch):
+    empty = tmp_path / 'Empty'
+    empty.mkdir()
+    assert _case_insensitive(empty) is (os.name == 'nt')
+    digits = tmp_path / 'Digits'
+    digits.mkdir()
+    (digits / '123').write_text('digits')
+    assert _case_insensitive(digits) is (os.name == 'nt')
+    assert _case_insensitive(tmp_path / 'missing') is (os.name == 'nt')
+    (digits / 'Probe.txt').write_text('probe')
+    with monkeypatch.context() as scope:
+        scope.setattr(os, 'lstat', lambda _path: (_ for _ in ()).throw(OSError('unavailable')))
+        assert _case_insensitive(digits) is (os.name == 'nt')
+
+
+def test_case_insensitive_probe_uses_root_entries_not_ancestors(tmp_path, monkeypatch):
+    root = tmp_path / 'RootCase'
+    root.mkdir()
+    child = root / 'Probe.txt'
+    child.write_text('probe')
+    swapped = root / 'pROBE.TXT'
+    original_lstat = os.lstat
+
+    def missing_swapped(path):
+        if Path(path) == swapped:
+            raise FileNotFoundError
+        return original_lstat(path)
+
+    with monkeypatch.context() as scope:
+        scope.setattr(os, 'lstat', missing_swapped)
+        assert not _case_insensitive(root)
+
+    def aliased_swapped(path):
+        if Path(path) == swapped:
+            return original_lstat(child)
+        return original_lstat(path)
+
+    with monkeypatch.context() as scope:
+        scope.setattr(os, 'lstat', aliased_swapped)
+        assert _case_insensitive(root)
 
 
 def test_exclusions_match_host_case_aliases(tmp_path):
@@ -473,6 +502,30 @@ def test_http_date_rounding_cannot_overestimate_remote_lease():
     assert deadline == 159
 
 
+def test_reply_watchdog_deadline_uses_the_latest_server_clock_bound():
+    current = datetime(2026, 10, 21, 12, 0, tzinfo=timezone.utc)
+    reply = Reply(b'', {'date': format_datetime(current)}, 100, 100.7, 100.7, 100)
+    expiry = current + timedelta(seconds=0.05)
+    assert reply.deadline(expiry) == pytest.approx(99.05)
+    assert reply.watchdog_deadline(expiry) == pytest.approx(100.75)
+
+
+def test_reply_deadlines_without_a_server_date_use_the_current_clock(monkeypatch):
+    current = datetime(2026, 10, 21, 12, 0, tzinfo=timezone.utc)
+
+    class FrozenDate(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return current.astimezone(tz) if tz is not None else current.replace(tzinfo=None)
+
+    monkeypatch.setattr(api_module, 'datetime', FrozenDate)
+    monkeypatch.setattr(api_module.time, 'perf_counter', lambda: 500.0)
+    reply = Reply(b'', {}, 10, 490, 490, 10)
+    expiry = current + timedelta(seconds=30)
+    assert reply.deadline(expiry) == pytest.approx(530.0)
+    assert reply.watchdog_deadline(expiry) == pytest.approx(530.0)
+
+
 @pytest.mark.parametrize(('date_change', 'received_at', 'event_upper'), [
     (0, 100.55, 111.67), (1, 101.65, 111.67), (2, 101.85, 111.52),
     (-1, 101.65, 114.32), (10, 101.65, 103.32),
@@ -566,12 +619,19 @@ def test_snapshot_waiting_and_failures_are_bounded(mode, configured, api_stub):
             isolate._lease.stop.set()
 
 
-@pytest.mark.parametrize('phase', ['before', 'between'])
+@pytest.mark.parametrize('phase', ['before', 'submission', 'between'])
 def test_package_installation_canceled_before_launch(phase, configured, api_stub):
-    """Prevent cancellation between packages from being reported as a pip failure or launching another package."""
+    """Prevent cancellation between packages or during submission from being reported as a pip failure."""
+    checks = 0
     token = SimpleToken()
     if phase == 'before':
         token.cancel()
+    elif phase == 'submission':
+        def check_token():
+            nonlocal checks
+            checks += 1
+            return checks > 1
+        token = ConditionToken(check_token, caching=False, suppress_exceptions=False)
     else:
         def complete(_request):
             token.cancel()
@@ -580,10 +640,12 @@ def test_package_installation_canceled_before_launch(phase, configured, api_stub
     with configured.scope as isolate:
         with pytest.raises(InterruptedInstallationError):
             isolate.install('package', 'next-package', token=token)
+        if phase == 'submission':
+            assert checks == 2
         for package in ('', ' ', 'bad\0package'):
             with pytest.raises(ValueError, match='Package names'):
                 isolate.install(package)
-        assert sum(r.url.path.endswith('/commands') for r in api_stub.requests) == (0 if phase == 'before' else 1)
+        assert sum(r.url.path.endswith('/commands') for r in api_stub.requests) == (0 if phase in ('before', 'submission') else 1)
 
 
 @pytest.mark.parametrize('mutation', ['wrong_computer', 'huge_score', 'invalid_time', 'wrong_name', 'missing_row', 'deep_json'])

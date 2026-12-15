@@ -53,19 +53,23 @@ def _is_windows_reparse_directory(info: os.stat_result) -> bool:
 
 
 def _case_insensitive(root: Path) -> bool:
-    for candidate in (root, *root.parents):
-        if not candidate.name:
-            continue
-        swapped_name = ''.join(char.swapcase() if 'a' <= char <= 'z' or 'A' <= char <= 'Z' else char for char in candidate.name)
-        if swapped_name == candidate.name:
-            continue
-        swapped = candidate.with_name(swapped_name)
-        try:
-            if not swapped.exists():
-                continue
-            return candidate.samefile(swapped)
-        except OSError:
-            return False
+    try:
+        with os.scandir(root) as entries:
+            for entry in entries:
+                name = entry.name
+                swapped_name = ''.join(char.swapcase() if 'a' <= char <= 'z' or 'A' <= char <= 'Z' else char for char in name)
+                if swapped_name == name:
+                    continue
+                try:
+                    original = os.lstat(root / name)
+                    swapped = os.lstat(root / swapped_name)
+                except FileNotFoundError:
+                    return False
+                except OSError:
+                    continue
+                return (original.st_dev, original.st_ino) == (swapped.st_dev, swapped.st_ino)
+    except OSError:
+        return os.name == 'nt'
     return os.name == 'nt'
 
 

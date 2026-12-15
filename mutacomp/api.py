@@ -160,11 +160,21 @@ class Reply:
         except ProtocolError:
             return self.headers_at
 
+    def _local_deadline(self, expiry: datetime) -> float:
+        now = time.perf_counter()
+        return now + (expiry - datetime.now(timezone.utc)).total_seconds()
+
     def deadline(self, expiry: datetime) -> float:
         clock = self.server_clock()
         if clock is not None:
             return clock.deadline_bounds(expiry)[0]
-        return self.sent_at + (expiry - datetime.now(timezone.utc)).total_seconds()
+        return self._local_deadline(expiry)
+
+    def watchdog_deadline(self, expiry: datetime) -> float:
+        clock = self.server_clock()
+        if clock is not None:
+            return clock.deadline_bounds(expiry)[1]
+        return self._local_deadline(expiry)
 
 
 @dataclass(frozen=True)

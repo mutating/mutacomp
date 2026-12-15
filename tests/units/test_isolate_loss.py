@@ -112,8 +112,10 @@ def test_foreign_process_isolate_operations_and_cleanup_are_local_only(configure
             lambda: isolate.run('work'), isolate.read, isolate.get_benchmarks,
             lambda: isolate.install('package'),
         ):
+            closed.clear()
             with pytest.raises(IsolateClosedError):
                 operation()
+            assert closed == ['api']
         lease = isolate._lease
         original_pid = lease._pid
         lease._pid = original_pid + 1
@@ -240,6 +242,30 @@ def test_non_utf8_settings_are_rejected_before_submission(field, value, configur
         finally:
             configured.settings.__values__[field] = original
         assert isolate.run('valid').success
+
+
+def test_command_watchdog_deadline_uses_the_latest_server_clock_bound(configured, api_stub, monkeypatch):
+    configured.settings.command_timeout = 1
+    configured.settings.retry_attempts = 1
+    isolate_id = api_stub.isolate_id
+    command_id = api_stub.command_id
+    api_stub.routes['POST', f'/v1/isolates/{isolate_id}/commands'] = lambda _request: httpx.Response(
+        202, headers={'Date': SERVER_DATE},
+        json={'id': command_id, 'isolate_id': isolate_id, 'status': 'queued', 'queued_deadline': '2026-12-08T12:00:20.050Z'},
+    )
+    remaining = []
+    original_set_pending = _Lease.set_pending
+
+    def record(lease, pending):
+        if pending is not None:
+            remaining.append(pending.deadline - isolate_module.time.perf_counter())
+        return original_set_pending(lease, pending)
+
+    monkeypatch.setattr(_Lease, 'set_pending', record)
+    with configured.scope as isolate:
+        assert isolate.run('work').success
+    assert len(remaining) == 1
+    assert 0.8 < remaining[0] < 1.5
 
 
 def test_command_watchdog_honors_deadlines_independently_of_poll_interval(configured, api_stub):

@@ -1595,6 +1595,9 @@ class MutacompIsolate(AbstractIsolate):
 
     def _work_lifetime(self, *, read_only: bool, allow_closed: bool, defer_constructor: bool) -> Generator[bool, Optional[BaseException], Optional[_FramedFailure]]:
         if not self._owns_process():
+            self._closed = True
+            with suppress(Exception):
+                self._api.close()
             raise IsolateClosedError('The isolate belongs to another process.')
         work = self._callback_work
         depth = work.depth
@@ -2082,7 +2085,7 @@ class MutacompIsolate(AbstractIsolate):
                 if accepted_status is not None:
                     self._lease.observe_command_status(pending, accepted_status)
                 if pending.terminal_status is None:
-                    pending.deadline = reply.deadline(when(payload.get('queued_deadline'))) + settings.command_timeout
+                    pending.deadline = reply.watchdog_deadline(when(payload.get('queued_deadline'))) + settings.command_timeout
                     self._lease.set_pending(pending)
                 status, result_payload = self._await_command(pending)
             except BaseException as error:
@@ -2507,6 +2510,8 @@ class MutacompIsolate(AbstractIsolate):
                 if not package.strip() or '\0' in package:
                     raise ValueError('Package names must be nonempty strings without NUL.')
                 result = self.run('python3 -m pip install -- ' + shlex.quote(package), token=token)
+                if isinstance(result, MutacompResult) and result.killed_by_token:
+                    raise InterruptedInstallationError('Package installation was canceled.')
                 if not result.success:
                     self._raise_failed_step(CannotInstallDependencyError('Remote package installation failed.', result))
                 if isinstance(result, MutacompResult) and result._isolate_lost:
