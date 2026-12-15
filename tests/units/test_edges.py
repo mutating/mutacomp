@@ -32,7 +32,14 @@ from mutacomp.errors import (
     ProtocolError,
     StateError,
 )
-from mutacomp.state import _actual_name, _relative_to_root
+from mutacomp.protocol import when
+from mutacomp.state import (
+    _actual_name,
+    _case_insensitive,
+    _exclusion_spec,
+    _matches,
+    _relative_to_root,
+)
 from tests.units.test_execution import result
 
 
@@ -156,6 +163,65 @@ def test_relative_target_distinguishes_inside_and_outside(tmp_path):
     target.write_text('payload')
     assert _relative_to_root(root, target) == target
     assert _relative_to_root(root, tmp_path) is None
+
+
+def test_exclusions_normalize_case_and_unicode():
+    spec = _exclusion_spec(['Secret.txt', 'Café.txt', '!keep.txt'], True)
+    assert _matches(spec, 'Secret.txt', False, True)
+    assert _matches(spec, 'secret.txt', False, True)
+    assert _matches(spec, 'Cafe\u0301.txt', False, True)
+    assert not _matches(spec, 'other.txt', False, True)
+    assert not _matches(spec, 'keep.txt', False, True)
+    normalized = _exclusion_spec(['Café.txt'], False)
+    assert _matches(normalized, 'Cafe\u0301.txt', False, False)
+    assert not _matches(normalized, 'café.txt', False, False)
+
+
+def test_case_insensitive_probe_is_best_effort(monkeypatch):
+    assert _case_insensitive(Path('/')) is (os.name == 'nt')
+    assert _case_insensitive(Path('/123')) is (os.name == 'nt')
+    original_exists = Path.exists
+    monkeypatch.setattr(Path, 'exists', lambda _self: (_ for _ in ()).throw(OSError('unavailable')))
+    assert not _case_insensitive(Path('/unlikely-case-probe'))
+    monkeypatch.setattr(Path, 'exists', original_exists)
+
+
+def test_exclusions_match_host_case_aliases(tmp_path):
+    root = tmp_path / 'CaseRoot'
+    root.mkdir()
+    (root / 'Secret.txt').write_text('secret')
+    (root / 'keep.txt').write_text('keep')
+    case_insensitive = (root / 'secret.txt').exists()
+    with open_tar(fileobj=BytesIO(MutacompManager(root, exclude=['secret.txt']).read())) as archive:
+        names = set(archive.getnames())
+    assert ('Secret.txt' not in names) is case_insensitive
+    assert 'keep.txt' in names
+
+
+def test_exclusions_match_host_unicode_aliases(tmp_path):
+    root = tmp_path / 'UnicodeRoot'
+    root.mkdir()
+    (root / 'Café.txt').write_text('unicode')
+    (root / 'keep.txt').write_text('keep')
+    if not (root / 'Cafe\u0301.txt').exists():
+        pytest.skip('A normalization-insensitive filesystem is required')
+    with open_tar(fileobj=BytesIO(MutacompManager(root, exclude=['Café.txt']).read())) as archive:
+        assert set(archive.getnames()) == {'keep.txt'}
+
+
+@pytest.mark.parametrize(('value', 'microsecond', 'hour'), [
+    ('2026-12-08T12:00:20Z', 0, 12),
+    ('2026-12-08T12:00:20.8Z', 800000, 12),
+    ('2026-12-08T12:00:20.80Z', 800000, 12),
+    ('2026-12-08T12:00:20.1234567Z', 123456, 12),
+    ('2026-12-08T12:00:20.0000001Z', 0, 12),
+    ('2026-12-08T12:00:20.123456789+02:00', 123456, 10),
+])
+def test_api_timestamps_accept_arbitrary_fractional_precision(value, microsecond, hour):
+    timestamp = when(value)
+    assert timestamp.microsecond == microsecond
+    assert timestamp.hour == hour
+    assert timestamp.tzinfo == timezone.utc
 
 
 @pytest.mark.parametrize('mode', ['file', 'header', 'padding'])

@@ -312,6 +312,15 @@ def test_cli_invalid_arguments_are_usage_errors(args, capsys):
     assert not captured.out
 
 
+def test_cli_invalid_usage_does_not_write_to_stdout_without_stderr(monkeypatch):
+    output = io.StringIO()
+    monkeypatch.setattr(cli_module, 'sys', SimpleNamespace(stdin=sys.stdin, stdout=output, stderr=None))
+    with pytest.raises(SystemExit) as caught:
+        main(['unknown'])
+    assert caught.value.code == 2
+    assert output.getvalue() == ''
+
+
 def test_cli_parser_writes_to_the_requested_file():
     target = io.StringIO()
     cli_module._Parser()._print_message('message\n', target)

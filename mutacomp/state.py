@@ -44,8 +44,36 @@ def _relative_to_root(root: Path, target: Path) -> Optional[Path]:
     return relative
 
 
+def _case_insensitive(root: Path) -> bool:
+    for candidate in (root, *root.parents):
+        if not candidate.name:
+            continue
+        swapped = candidate.with_name(candidate.name.swapcase())
+        if swapped == candidate:
+            continue
+        try:
+            return swapped.exists() and candidate.samefile(swapped)
+        except OSError:
+            return False
+    return os.name == 'nt'
+
+
+def _exclusion_spec(exclude: Optional[List[str]], ignore_case: bool) -> GitIgnoreSpec:
+    lines = []
+    for line in exclude or []:
+        normalized = unicodedata.normalize('NFC', line)
+        lines.append(normalized.casefold() if ignore_case else normalized)
+    return GitIgnoreSpec.from_lines(lines)
+
+
+def _matches(spec: GitIgnoreSpec, relative: str, is_directory: bool, ignore_case: bool) -> bool:
+    candidate = unicodedata.normalize('NFC', relative)
+    if ignore_case:
+        candidate = candidate.casefold()
+    return spec.match_file(candidate + ('/' if is_directory else ''))
+
+
 def read_state(path: Path, exclude: Optional[List[str]], limit: int) -> bytes:
-    spec = GitIgnoreSpec.from_lines(exclude or [])
     buffer = BytesIO()
 
     def portable(info: tarfile.TarInfo) -> tarfile.TarInfo:
@@ -62,6 +90,8 @@ def read_state(path: Path, exclude: Optional[List[str]], limit: int) -> bytes:
         if not path.is_dir():
             raise StateError('The state root must be an existing directory.')
         root = path.resolve()
+        ignore_case = _case_insensitive(root)
+        spec = _exclusion_spec(exclude, ignore_case)
         with tarfile.open(fileobj=buffer, mode='w') as archive:
             for directory, dirs, files in os.walk(root, followlinks=False, onerror=_walk_error):
                 for name in sorted(dirs + files):
@@ -69,7 +99,7 @@ def read_state(path: Path, exclude: Optional[List[str]], limit: int) -> bytes:
                     relative = item.relative_to(root).as_posix()
                     kind = item.lstat().st_mode
                     is_directory = stat.S_ISDIR(kind)
-                    if not spec.match_file(relative + ('/' if is_directory else '')):
+                    if not _matches(spec, relative, is_directory, ignore_case):
                         if not is_directory and not stat.S_ISREG(kind) and not stat.S_ISLNK(kind):
                             raise StateError('State contains an unsupported special file.')
                         if stat.S_ISREG(kind) and item.stat().st_size + buffer.tell() > limit:

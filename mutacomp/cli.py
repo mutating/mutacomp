@@ -2,7 +2,7 @@
 
 import argparse
 import sys
-from typing import Optional, Sequence, cast
+from typing import NoReturn, Optional, Sequence, cast
 
 from mutacomp.errors import AuthenticationCancelledError, MutacompError
 from mutacomp.manager import MutacompManager
@@ -14,6 +14,11 @@ class _Parser(argparse.ArgumentParser):
         if message:
             stream = file if file is not None else (sys.stdout if sys.stdout is not None else sys.stderr)
             write(stream, message)
+
+    def error(self, message: str) -> NoReturn:
+        write(sys.stderr, self.format_usage())
+        write(sys.stderr, f'{self.prog}: error: {message}\n')
+        self.exit(2)
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
