@@ -2008,12 +2008,13 @@ class MutacompIsolate(AbstractIsolate):
         self._check_before_work()
         if not isinstance(command, str) or not command.strip() or len(command) > 65536 or '\0' in command:
             raise ValueError('Command must be nonempty text of at most 65536 characters without NUL.')
-        command.encode('utf-8')
+        settings = self._api.settings
+        for value in (command, settings.cwd, settings.image, *settings.env.keys(), *settings.env.values()):
+            value.encode('utf-8')
         if not self._evaluate_token(token):
             skipped = MutacompResult(success=False, killed_by_token=True)
             self._lease.cleanup.results += (skipped,)
             return skipped
-        settings = self._api.settings
         pending: Optional[_Pending] = None
         status: Optional[str] = None
         accepted = False

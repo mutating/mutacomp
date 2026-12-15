@@ -33,12 +33,20 @@ def _space(value: Number) -> bool:
     return not isinstance(value, bool) and 1 <= value * 1024 ** 3 <= 2 ** 60
 
 
+def _utf8(value: str) -> bool:
+    try:
+        value.encode('utf-8')
+        return True
+    except UnicodeEncodeError:
+        return False
+
+
 def _cwd(value: str) -> bool:
-    return bool(value) and not value.startswith('/') and '..' not in value.split('/') and not any(c in value for c in ('\\', ':', '\0')) and len(value) <= 1024
+    return _utf8(value) and bool(value) and not value.startswith('/') and '..' not in value.split('/') and not any(c in value for c in ('\\', ':', '\0')) and len(value) <= 1024
 
 
 def _env(value: Dict[str, str]) -> bool:
-    return len(value) <= 100 and all(key and len(key) <= 200 and '=' not in key and '\0' not in key and len(item) <= 8192 and '\0' not in item for key, item in value.items())
+    return len(value) <= 100 and all(_utf8(key) and _utf8(item) and key and len(key) <= 200 and '=' not in key and '\0' not in key and len(item) <= 8192 and '\0' not in item for key, item in value.items())
 
 
 def _empty_env() -> Dict[str, str]:
@@ -50,7 +58,7 @@ def _timeout(value: int) -> bool:
 
 
 def _image(value: str) -> bool:
-    return bool(value.strip()) and len(value) <= 300
+    return _utf8(value) and bool(value.strip()) and len(value) <= 300
 
 
 def _attempts(value: int) -> bool:

@@ -410,6 +410,15 @@ def test_status_reports_unknown_auth_validity_separately(failure, configured, ap
     assert all(client.is_closed for client in api_stub.clients)
 
 
+@pytest.mark.parametrize(('field', 'value'), [
+    ('cwd', '\ud800'), ('image', '\ud800'),
+    ('env', {'KEY': '\ud800'}), ('env', {'\ud800': 'value'}),
+])
+def test_settings_reject_non_utf8_text(field, value):
+    with pytest.raises(ValueError, match=field):
+        Settings(**{field: value})
+
+
 @pytest.mark.parametrize(('url', 'valid'), [
     ('http://host:bad/v1', False), ('https://[bad/v1', False),
     ('https://☃.invalid/v1', False), ('https://api.invalid/\0/v1', False),
