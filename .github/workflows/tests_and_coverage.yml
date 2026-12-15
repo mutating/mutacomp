@@ -103,24 +103,32 @@ jobs:
       run: |
         uv venv --python python "$RUNNER_TEMP/mutacomp-wheel"
         uv pip install --python "$RUNNER_TEMP/mutacomp-wheel/bin/python" -r requirements_dev.txt
+        uv venv --python python "$RUNNER_TEMP/mutacomp-sdist"
+        uv pip install --python "$RUNNER_TEMP/mutacomp-sdist/bin/python" -r requirements_dev.txt
 
-    - name: Build and install the wheel
+    - name: Build and install the distributions
       shell: bash
       run: |
         "$RUNNER_TEMP/mutacomp-wheel/bin/python" -m build .
         uv pip install --python "$RUNNER_TEMP/mutacomp-wheel/bin/python" dist/*.whl
+        uv pip install --python "$RUNNER_TEMP/mutacomp-sdist/bin/python" dist/*.tar.gz
 
-    - name: Verify the installed wheel is typed
+    - name: Verify the installed distributions are typed
       shell: bash
       run: |
         cd "$RUNNER_TEMP"
-        "$RUNNER_TEMP/mutacomp-wheel/bin/python" -c "import pathlib, sys, mutacomp; location = pathlib.Path(mutacomp.__file__).resolve(); assert location.is_relative_to(pathlib.Path(sys.prefix).resolve()), location; marker = location.with_name('py.typed'); assert marker.is_file(), marker"
+        for distribution in wheel sdist; do
+          "$RUNNER_TEMP/mutacomp-$distribution/bin/python" -c "import pathlib, sys, mutacomp; location = pathlib.Path(mutacomp.__file__).resolve(); assert location.is_relative_to(pathlib.Path(sys.prefix).resolve()), location; marker = location.with_name('py.typed'); assert marker.is_file(), marker"
+        done
 
-    - name: Run e2e against the installed wheel
+    - name: Run e2e against the installed distributions
       shell: bash
       run: |
-        mkdir "$RUNNER_TEMP/mutacomp-wheel-tests"
-        cp -R tests "$RUNNER_TEMP/mutacomp-wheel-tests/tests"
-        cd "$RUNNER_TEMP/mutacomp-wheel-tests"
-        unset PYTHONPATH
-        "$RUNNER_TEMP/mutacomp-wheel/bin/python" -m pytest tests/e2e tests/units/test_dns_failover.py
+        for distribution in wheel sdist; do
+          tests_dir="$RUNNER_TEMP/mutacomp-$distribution-tests"
+          mkdir "$tests_dir"
+          cp -R tests "$tests_dir/tests"
+          cd "$tests_dir"
+          unset PYTHONPATH
+          "$RUNNER_TEMP/mutacomp-$distribution/bin/python" -m pytest tests/e2e tests/units/test_dns_failover.py
+        done

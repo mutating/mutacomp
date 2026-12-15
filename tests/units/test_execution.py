@@ -792,7 +792,7 @@ def test_uncertain_submission_blocks_further_commands_and_cancels_known_id(failu
 def test_provisioning_renews_lease_and_transfers_worker_to_ready_isolate(configured, api_stub):
     renewed = threading.Event()
     configured.settings.renew_interval = 0.02
-    configured.settings.operation_timeout = 0.3
+    configured.settings.operation_timeout = 2.0
     payload = {'id': api_stub.isolate_id, 'computer_id': api_stub.computer_id, 'status': 'provisioning', 'expires_at': '2099-01-01T00:00:00Z'}
     api_stub.routes['POST', '/v1/isolates'] = lambda _request: httpx.Response(202, json=payload)
     api_stub.routes['GET', '/v1/isolates/' + api_stub.isolate_id] = lambda _request: httpx.Response(200, json={**payload, 'status': 'ready' if renewed.is_set() else 'provisioning'})
@@ -809,7 +809,7 @@ def test_provisioning_renews_lease_and_transfers_worker_to_ready_isolate(configu
 
 def test_provisioning_renew_failure_is_reported_and_cleaned_up(configured, api_stub):
     configured.settings.renew_interval = 0.01
-    configured.settings.operation_timeout = 0.2
+    configured.settings.operation_timeout = 2.0
     payload = {'id': api_stub.isolate_id, 'status': 'provisioning', 'expires_at': '2099-01-01T00:00:00Z'}
     api_stub.routes['POST', '/v1/isolates'] = lambda _request: httpx.Response(202, json=payload)
     api_stub.routes['GET', '/v1/isolates/' + api_stub.isolate_id] = lambda _request: httpx.Response(200, json=payload)

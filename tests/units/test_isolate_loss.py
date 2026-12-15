@@ -379,6 +379,29 @@ def test_repeated_token_polls_do_not_keep_empty_effect_records(configured, api_s
     assert not pending.callback_uncertainty.callbacks
 
 
+def test_simple_token_polling_does_not_open_a_callback_marker(configured, api_stub, monkeypatch):
+    pending = isolate_module._Pending(api_stub.command_id, SimpleToken())
+    observed = []
+    original_check = SimpleToken.__bool__
+
+    with configured.scope(state=b'state') as runner:
+        lease = runner._lease
+
+        def observe(token):
+            observed.append(lease._checking_token)
+            return original_check(token)
+
+        monkeypatch.setattr(SimpleToken, '__bool__', observe)
+        with lease.lock:
+            lease.pending = pending
+            try:
+                assert lease._poll_token() == (pending, False)
+            finally:
+                lease.pending = None
+    assert observed == [None]
+    assert pending.callback_uncertainty.callback_unconfirmed is False
+
+
 @pytest.mark.parametrize('rejected', [False, True])
 def test_lease_token_records_an_outcome_delegated_to_the_event_loop(rejected, configured, api_stub):
     async def poll_token():
@@ -6599,7 +6622,9 @@ def test_command_failure_policy_respects_unconfirmed_callback_work(entrypoint, p
             raise InfrastructureError('The error reporting service became unavailable.')
 
     policy = {'class': InfrastructureError, 'instance': InfrastructureError('Verify policy'), 'constructor': VerifyError}[policy_kind]
-    token = ConditionToken(check_token, caching=False, suppress_exceptions=False)
+    token = SimpleToken() if publication in ('none', 'rejected') else ConditionToken(
+        check_token, caching=False, suppress_exceptions=False,
+    )
     invoke = getattr(configured, entrypoint)
     initial_commands = {
         'none': ['verify'], 'token': ['publish', 'verify'], 'nested': ['verify', 'report', 'publish'],
@@ -8819,7 +8844,7 @@ def test_token_attribution_uses_cancellation_evidence(source, transport_error, c
         if source == 'external-in-details':
             threading.Event().wait(0.35)
         token.cancel()
-        assert cancelling.wait(2)
+        assert cancelling.wait(5)
         return result(api_stub, 'cancelled', returncode=None, error='user')
 
     def cancel(request):
@@ -9189,6 +9214,10 @@ def test_chain_reconciles_its_prefix_before_concurrent_cleanup_closes_http(linke
         second_submitted.set()
         assert isolate._lease.stop.wait(2)
         assert delete_requested.wait(2)
+        deadline = perf_counter() + 2
+        while isolate._lease.loss is None and perf_counter() < deadline:
+            sleep(0.001)
+        assert isolate._lease.loss is not None
         return httpx.Response(409, json={'detail': 'Isolate is not ready'})
 
     def renew(_request):

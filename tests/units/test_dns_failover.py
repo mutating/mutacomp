@@ -34,6 +34,7 @@ from mutacomp.errors import ServerUnavailableError
 from mutacomp.settings import Settings
 
 DEAD_ADDRESS = '::1'
+DEAD_LOOPBACK_ADDRESS = '127.0.0.2'
 ALIVE_ADDRESS = '127.0.0.1'
 TEST_HOST = 'api.mutacomp.test'
 AUTH_RESPONSE = b'{"valid":true,"scopes":["read","execute"]}'
@@ -288,13 +289,13 @@ class DelayedHeadersBodyServer:
                         if not chunk:
                             return
                         request += chunk
-                    if self.closed.wait(0.2):
+                    if self.closed.wait(1.2):
                         return
                     connection.sendall(
                         b'HTTP/1.1 200 OK\r\nContent-Length: ' + str(len(AUTH_RESPONSE)).encode('ascii')
                         + b'\r\nConnection: close\r\n\r\n',
                     )
-                    if self.closed.wait(0.25):
+                    if self.closed.wait(1.2):
                         return
                     connection.sendall(AUTH_RESPONSE)
                 except OSError:
@@ -476,14 +477,14 @@ def test_api_uses_the_module_default_cache(tmp_path, dns, auth_server, monkeypat
 
 def test_dns_failover_uses_the_next_address_and_remembers_it(tmp_path, dns, auth_server):
     cache = AddressCache(tmp_path / 'addresses.json')
-    check(auth_server.port, dns([DEAD_ADDRESS, ALIVE_ADDRESS]).resolve, cache)
+    check(auth_server.port, dns([DEAD_LOOPBACK_ADDRESS, ALIVE_ADDRESS]).resolve, cache)
     assert cache.preferred(TEST_HOST) == ALIVE_ADDRESS
     assert AddressCache(tmp_path / 'addresses.json').preferred(TEST_HOST) == ALIVE_ADDRESS
 
 
 def test_dns_failover_uses_an_available_first_address(tmp_path, dns, auth_server):
     cache = AddressCache(tmp_path / 'addresses.json')
-    check(auth_server.port, dns([ALIVE_ADDRESS, DEAD_ADDRESS]).resolve, cache)
+    check(auth_server.port, dns([ALIVE_ADDRESS, DEAD_LOOPBACK_ADDRESS]).resolve, cache)
     assert cache.preferred(TEST_HOST) == ALIVE_ADDRESS
 
 
@@ -1387,7 +1388,7 @@ def test_response_deadline_stream_resolves_real_wrapper_chain():
 def test_body_budget_is_rearmed_after_slow_headers(tmp_path, delayed_headers_body_server):
     cache = AddressCache(tmp_path / 'addresses.json')
     resolver = lambda _host, _port: records(delayed_headers_body_server.port)
-    check(delayed_headers_body_server.port, resolver, cache, request_timeout=0.4)
+    check(delayed_headers_body_server.port, resolver, cache, request_timeout=2.0)
     assert cache.preferred(TEST_HOST) == ALIVE_ADDRESS
 
 

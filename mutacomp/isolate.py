@@ -1120,6 +1120,9 @@ class _Lease:
                 return None
             if type(pending.token) is DefaultToken:
                 return pending, False
+            if type(pending.token) is SimpleToken:
+                # A plain token cannot publish callback work or block lease cleanup.
+                return pending, not pending.token
             self._checking_token = pending
             uncertainty = pending.callback_uncertainty
             previously_unconfirmed = uncertainty.callback_unconfirmed is True
