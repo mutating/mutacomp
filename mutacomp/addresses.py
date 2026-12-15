@@ -3,6 +3,7 @@
 import json
 import os
 import socket
+import ssl
 import tempfile
 import threading
 import time
@@ -41,17 +42,29 @@ ADDRESS_FINISH_EXTENSION = 'mutacomp_address_finish'
 class _ResultStream(httpx.SyncByteStream):
     """Mark an address after its response body succeeds or fails."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self, stream: httpx.SyncByteStream, finish: Callable[[bool], None],
         *, unread_answered: Optional[bool] = False, auto_finish: bool = True,
+        deadline_stream: Optional['_DeadlineStream'] = None,
+        release_transport: Optional[Callable[[], None]] = None,
     ) -> None:
         self.stream = stream
         self.finish = finish
         self.unread_answered = unread_answered
         self.auto_finish = auto_finish
+        self.deadline_stream = deadline_stream
+        self.release_transport = release_transport
+        self.released_transport = False
         self.started = False
         self.completed = False
         self.finished = False
+
+    def _release_resources(self) -> None:
+        if self.deadline_stream is not None:
+            self.deadline_stream.deadline = None
+        if self.release_transport is not None and not self.released_transport:
+            self.released_transport = True
+            self.release_transport()
 
     def _finish(self, answered: bool) -> None:
         if not self.finished:
@@ -63,6 +76,7 @@ class _ResultStream(httpx.SyncByteStream):
         try:
             yield from self.stream
         except BaseException:
+            self._release_resources()
             self._finish(False)
             raise
         self.completed = True
@@ -71,6 +85,7 @@ class _ResultStream(httpx.SyncByteStream):
         try:
             self.stream.close()
         finally:
+            self._release_resources()
             if self.auto_finish:
                 if self.started:
                     self._finish(self.completed)
@@ -295,6 +310,62 @@ def preferred_first(records: List[AddressInfo], preferred: Optional[str]) -> Lis
     return records
 
 
+class _DeadlineStream(httpcore.NetworkStream):
+    """Bound each socket read for a response by the remaining body budget."""
+
+    def __init__(self, stream: httpcore.NetworkStream) -> None:
+        self.stream = stream
+        self.deadline: Optional[float] = None
+
+    def read(self, max_bytes: int, timeout: Optional[float] = None) -> bytes:
+        if self.deadline is not None:
+            remaining = self.deadline - time.perf_counter()
+            if remaining <= 0:
+                raise httpcore.ReadTimeout('The response body exceeded its time budget.')
+            timeout = remaining if timeout is None else min(timeout, remaining)
+        return self.stream.read(max_bytes, timeout)
+
+    def write(self, buffer: bytes, timeout: Optional[float] = None) -> None:
+        self.stream.write(buffer, timeout)
+
+    def close(self) -> None:
+        self.stream.close()
+
+    def start_tls(
+        self, ssl_context: ssl.SSLContext, server_hostname: Optional[str] = None,
+        timeout: Optional[float] = None,
+    ) -> httpcore.NetworkStream:
+        return _DeadlineStream(self.stream.start_tls(ssl_context, server_hostname, timeout))
+
+    def get_extra_info(self, info: str) -> object:
+        return cast(object, self.stream.get_extra_info(info))
+
+
+def _connection_stream(connection: object) -> Optional[httpcore.NetworkStream]:
+    stream = cast(Optional[httpcore.NetworkStream], getattr(connection, '_network_stream', None))
+    if stream is not None:
+        return stream
+    inner = cast(Optional[object], getattr(connection, '_connection', None))
+    return cast(Optional[httpcore.NetworkStream], getattr(inner, '_network_stream', None))
+
+
+def _response_deadline_stream(response: httpx.Response) -> Optional[_DeadlineStream]:
+    stream = cast(object, response.stream)
+    while True:
+        if isinstance(stream, _DeadlineStream):
+            return stream
+        nested = cast(Optional[object], getattr(stream, '_httpcore_stream', None))
+        if nested is None:
+            nested = cast(Optional[object], getattr(stream, '_stream', None))
+        if nested is None:
+            nested = cast(Optional[object], getattr(stream, '_connection', None))
+        if nested is None:
+            nested = cast(Optional[object], getattr(stream, '_network_stream', None))
+        if nested is None:
+            return None
+        stream = nested
+
+
 class AddressBackend(httpcore.SyncBackend):
     """Connect a single resolved address, preserving the original hostname for TLS."""
 
@@ -337,7 +408,7 @@ class AddressBackend(httpcore.SyncBackend):
             with suppress(OSError):
                 sock.close()
             raise
-        return SyncStream(sock)
+        return _DeadlineStream(SyncStream(sock))
 
 
 class AddressTransport(httpx.BaseTransport):
@@ -347,6 +418,8 @@ class AddressTransport(httpx.BaseTransport):
         self.cache = cache
         self.resolver = resolver
         self._transports: Dict[str, httpx.HTTPTransport] = {}
+        self._active_transports: Dict[str, int] = {}
+        self._evict_transports: Set[str] = set()
         self._failed: Set[Tuple[str, str]] = set()
         self._resolved: Dict[Tuple[str, int], List[AddressInfo]] = {}
         self._lock = threading.Lock()
@@ -364,12 +437,17 @@ class AddressTransport(httpx.BaseTransport):
                 pool = cast(Optional[object], getattr(transport, '_pool', None))
                 connections = cast(Iterable[object], getattr(pool, '_connections', ()))
                 for connection in list(connections):
-                    stream = cast(Optional[SyncStream], getattr(connection, '_network_stream', None))
+                    stream = _connection_stream(connection)
                     if stream is not None:
                         with suppress(Exception):
                             stream.close()
+            self._active_transports = {}
+            self._evict_transports = set()
             self._failed = set()
             self._resolved = {}
+
+    def _transport_key(self, host: str, record: AddressInfo) -> str:
+        return host + '@' + repr(record[4])
 
     def _resolve(self, host: str, port: int) -> List[AddressInfo]:
         self._ensure_process()
@@ -388,8 +466,28 @@ class AddressTransport(httpx.BaseTransport):
             if fallback is not None:
                 return preferred_first(list(fallback), self.cache.preferred(host))
             raise httpx.ConnectError('No addresses resolved for ' + host)
+        stale: List[httpx.HTTPTransport] = []
         with self._lock:
             self._resolved[key] = list(records)
+            active_keys = {
+                self._transport_key(resolved_host, record)
+                for (resolved_host, _), resolved in self._resolved.items()
+                if resolved_host == host
+                for record in resolved
+            }
+            prefix = host + '@'
+            for transport_key in list(self._transports):
+                if not transport_key.startswith(prefix):
+                    continue
+                if transport_key in active_keys:
+                    self._evict_transports.discard(transport_key)
+                elif self._active_transports.get(transport_key, 0):
+                    self._evict_transports.add(transport_key)
+                else:
+                    stale.append(self._transports.pop(transport_key))
+        for transport in stale:
+            with suppress(Exception):
+                transport.close()
         return preferred_first(records, self.cache.preferred(host))
 
     def _ordered(self, host: str, port: int) -> List[AddressInfo]:
@@ -408,7 +506,7 @@ class AddressTransport(httpx.BaseTransport):
 
     def _transport(self, record: AddressInfo, host: str) -> httpx.HTTPTransport:
         self._ensure_process()
-        key = host + '@' + repr(record[4])
+        key = self._transport_key(host, record)
         with self._lock:
             transport = self._transports.get(key)
             if transport is None:
@@ -416,6 +514,29 @@ class AddressTransport(httpx.BaseTransport):
                 transport._pool._network_backend = AddressBackend(record)
                 self._transports[key] = transport
             return transport
+
+    def _acquire_transport(self, record: AddressInfo, host: str) -> Tuple[httpx.HTTPTransport, str]:
+        transport = self._transport(record, host)
+        key = self._transport_key(host, record)
+        with self._lock:
+            self._evict_transports.discard(key)
+            self._active_transports[key] = self._active_transports.get(key, 0) + 1
+        return transport, key
+
+    def _release_transport(self, key: str) -> None:
+        stale: Optional[httpx.HTTPTransport] = None
+        with self._lock:
+            remaining = self._active_transports.get(key, 0) - 1
+            if remaining > 0:
+                self._active_transports[key] = remaining
+            else:
+                self._active_transports.pop(key, None)
+                if key in self._evict_transports:
+                    self._evict_transports.discard(key)
+                    stale = self._transports.pop(key, None)
+        if stale is not None:
+            with suppress(Exception):
+                stale.close()
 
     def _mark_failed(self, host: str, record: AddressInfo) -> None:
         self._ensure_process()
@@ -469,9 +590,11 @@ class AddressTransport(httpx.BaseTransport):
                     attempt_timeout = dict(timeout)
                     attempt_timeout['connect'] = remaining_budget / (len(records) - index)
                     extensions['timeout'] = attempt_timeout
+                transport, transport_key = self._acquire_transport(record, host)
                 try:
-                    response = self._transport(record, host).handle_request(request)
+                    response = transport.handle_request(request)
                 except httpx.TransportError as error:
+                    self._release_transport(transport_key)
                     self._mark_failed(host, record)
                     last_error = error
                     if remaining_budget is not None and isinstance(error, UNSENT_ERRORS):
@@ -479,12 +602,30 @@ class AddressTransport(httpx.BaseTransport):
                     if request.method in SAFE_METHODS or isinstance(error, UNSENT_ERRORS):
                         continue
                     raise
+                except BaseException:
+                    self._release_transport(transport_key)
+                    raise
+                released = False
+                def release_transport(selected_key: str = transport_key) -> None:
+                    nonlocal released
+                    if not released:
+                        released = True
+                        self._release_transport(selected_key)
+                deadline_stream = _response_deadline_stream(response)
+                read_timeout = cast(Optional[float], timeout.get('read'))
+                if deadline_stream is not None and read_timeout is not None:
+                    deadline_stream.deadline = time.perf_counter() + read_timeout
                 if not 200 <= response.status_code < 300:
                     if response.status_code in RETRYABLE_STATUSES or response.status_code >= 500:
                         self._mark_failed(host, record)
                         if last_response is not None:
                             with suppress(Exception):
                                 last_response.close()
+                        response.stream = _ResultStream(
+                            cast(httpx.SyncByteStream, response.stream), lambda _answered: None,
+                            auto_finish=False, deadline_stream=deadline_stream,
+                            release_transport=release_transport,
+                        )
                         last_response = response
                         if request.method in SAFE_METHODS:
                             continue
@@ -498,7 +639,8 @@ class AddressTransport(httpx.BaseTransport):
                     defer = bool(extensions.get(DEFER_FINISH_EXTENSION))
                     response.stream = _ResultStream(
                         cast(httpx.SyncByteStream, response.stream), finish_error,
-                        unread_answered=None, auto_finish=not defer,
+                        unread_answered=None, auto_finish=not defer, deadline_stream=deadline_stream,
+                        release_transport=release_transport,
                     )
                     cast(Dict[str, object], response.extensions)[ADDRESS_FINISH_EXTENSION] = finish_error
                     return response
@@ -513,7 +655,8 @@ class AddressTransport(httpx.BaseTransport):
                 defer = bool(extensions.get(DEFER_FINISH_EXTENSION))
                 response.stream = _ResultStream(
                     cast(httpx.SyncByteStream, response.stream), finish,
-                    unread_answered=skip_body, auto_finish=not defer,
+                    unread_answered=skip_body, auto_finish=not defer, deadline_stream=deadline_stream,
+                    release_transport=release_transport,
                 )
                 cast(Dict[str, object], response.extensions)[ADDRESS_FINISH_EXTENSION] = finish
                 return response
@@ -533,6 +676,8 @@ class AddressTransport(httpx.BaseTransport):
         with self._lock:
             transports = list(self._transports.values())
             self._transports.clear()
+            self._active_transports = {}
+            self._evict_transports = set()
             self._resolved.clear()
             self._failed = set()
         for transport in transports:

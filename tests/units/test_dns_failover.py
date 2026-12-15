@@ -163,6 +163,56 @@ CERTIFICATE = CERTIFICATES / 'api.mutacomp.test.crt'
 PRIVATE_KEY = CERTIFICATES / 'api.mutacomp.test.key'
 
 
+class SlowHeaderServer:
+    """Send an endless gzip filename so decoded chunks never reach the API loop."""
+
+    def __init__(self) -> None:
+        self.socket = socket.socket()
+        self.socket.bind((ALIVE_ADDRESS, 0))
+        self.socket.listen()
+        self.socket.settimeout(0.1)
+        self.port = self.socket.getsockname()[1]
+        self.closed = threading.Event()
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
+
+    def _serve(self) -> None:
+        while not self.closed.is_set():
+            try:
+                connection, _ = self.socket.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            with connection:
+                connection.settimeout(1)
+                try:
+                    request = b''
+                    while b'\r\n\r\n' not in request:
+                        chunk = connection.recv(4096)
+                        if not chunk:
+                            return
+                        request += chunk
+                    connection.sendall(
+                        b'HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n'
+                        b'Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n',
+                    )
+                    prefix = b'\x1f\x8b\x08\x08\x00\x00\x00\x00\x00\xff' + b'A' * 22
+                    for index in range(60):
+                        data = prefix if index == 0 else b'A' * 32
+                        if self.closed.wait(0.05):
+                            return
+                        connection.sendall(('%x\r\n' % len(data)).encode('ascii') + data + b'\r\n')
+                    connection.sendall(b'0\r\n\r\n')
+                except OSError:
+                    return
+
+    def close(self) -> None:
+        self.closed.set()
+        self.socket.close()
+        self.thread.join(1)
+
+
 class TLSServer:
     """A local HTTPS server with a certificate for TEST_HOST."""
 
@@ -236,6 +286,15 @@ def auth_server():
 @pytest.fixture
 def reset_server():
     server = ResetServer()
+    try:
+        yield server
+    finally:
+        server.close()
+
+
+@pytest.fixture
+def slow_header_server():
+    server = SlowHeaderServer()
     try:
         yield server
     finally:
@@ -854,12 +913,15 @@ def test_transport_closes_inherited_pool_sockets_after_a_fork(tmp_path, monkeypa
     class Connection:
         _network_stream = Stream()
 
+    class NestedConnection:
+        _connection = Connection()
+
     class EmptyConnection:
         _network_stream = None
 
     class Pool:
         def __init__(self):
-            self._connections = [Connection(), EmptyConnection()]
+            self._connections = [Connection(), NestedConnection(), EmptyConnection()]
 
     inherited = FakeTransport(None, [], 'inherited')
     inherited._pool = Pool()
@@ -868,7 +930,7 @@ def test_transport_closes_inherited_pool_sockets_after_a_fork(tmp_path, monkeypa
     original_pid = os.getpid()
     monkeypatch.setattr(addresses_module.os, 'getpid', lambda: original_pid + 1)
     transport._ensure_process()
-    assert closed == ['closed']
+    assert closed == ['closed', 'closed']
     assert transport._transports == {}
 
 
@@ -1023,6 +1085,62 @@ def test_default_cache_import_survives_home_failure():
         "assert addresses._default_cache.path is None\n"
     )
     subprocess.run([sys.executable, '-c', code], check=True, env={**os.environ, 'PYTHONPATH': str(root)})
+
+
+def test_deadline_stream_bounds_reads_and_delegates(monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(addresses_module.time, 'perf_counter', lambda: clock[0])
+    calls = []
+
+    class Inner:
+        def read(self, max_bytes, timeout=None):
+            calls.append(('read', max_bytes, timeout))
+            return b'data'
+
+        def write(self, buffer, timeout=None):
+            calls.append(('write', buffer, timeout))
+
+        def close(self):
+            calls.append(('close',))
+
+        def start_tls(self, _ssl_context, server_hostname=None, timeout=None):
+            calls.append(('start_tls', server_hostname, timeout))
+            return Inner()
+
+        def get_extra_info(self, info):
+            return info
+
+    inner = Inner()
+    stream = addresses_module._DeadlineStream(inner)
+    assert stream.read(4, 5.0) == b'data'
+    assert calls[-1] == ('read', 4, 5.0)
+    stream.deadline = 2.0
+    clock[0] = 0.5
+    assert stream.read(4, 5.0) == b'data'
+    assert calls[-1] == ('read', 4, 1.5)
+    assert stream.read(4, None) == b'data'
+    assert calls[-1] == ('read', 4, 1.5)
+    clock[0] = 2.0
+    with pytest.raises(httpcore.ReadTimeout):
+        stream.read(4, 5.0)
+    stream.deadline = None
+    stream.write(b'payload', 1.0)
+    assert ('write', b'payload', 1.0) in calls
+    assert stream.get_extra_info('socket') == 'socket'
+    wrapped = stream.start_tls(ssl.create_default_context(), 'api.mutacomp.test', 1.0)
+    assert isinstance(wrapped, addresses_module._DeadlineStream)
+    stream.close()
+    assert ('close',) in calls
+
+
+def test_response_body_budget_covers_raw_decoder_and_framing(tmp_path, slow_header_server):
+    cache = AddressCache(tmp_path / 'addresses.json')
+    resolver = lambda _host, _port: records(slow_header_server.port)
+    started = time.perf_counter()
+    with pytest.raises(ServerUnavailableError):
+        check(slow_header_server.port, resolver, cache, request_timeout=0.2)
+    assert time.perf_counter() - started < 1.5
+    assert cache.preferred(TEST_HOST) is None
 
 
 def test_address_backend_connects_and_supports_local_options():
@@ -1203,6 +1321,43 @@ def test_transport_reuses_and_closes_per_address_pools(tmp_path, monkeypatch):
     assert closed == [pool]
     assert transport._transports == {}
     assert transport._resolved == {}
+    transport.close()
+
+
+def test_transport_evicts_removed_address_pools_and_defers_active_ones(tmp_path, monkeypatch):
+    first = (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, TEST_HOST, ('192.0.2.1', 80))
+    second = (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, TEST_HOST, ('192.0.2.2', 80))
+    current = [first]
+    transport = AddressTransport(AddressCache(tmp_path / 'addresses.json'), lambda _host, _port: list(current))
+    transport._resolve(TEST_HOST, 80)
+    first_pool = transport._transport(first, TEST_HOST)
+    other_pool = transport._transport(first, 'other.example')
+    first_key = transport._transport_key(TEST_HOST, first)
+    closed = []
+    original_first_close = first_pool.close
+    monkeypatch.setattr(first_pool, 'close', lambda: (closed.append(first_key), original_first_close()))
+    transport._resolve(TEST_HOST, 80)
+
+    transport._active_transports[first_key] = 2
+    current[:] = [second]
+    transport._resolve(TEST_HOST, 80)
+    assert first_key in transport._transports
+    assert not closed
+    transport._release_transport(first_key)
+    assert first_key in transport._transports
+    transport._release_transport(first_key)
+    assert first_key not in transport._transports
+    assert closed == [first_key]
+
+    second_pool = transport._transport(second, TEST_HOST)
+    second_key = transport._transport_key(TEST_HOST, second)
+    original_second_close = second_pool.close
+    monkeypatch.setattr(second_pool, 'close', lambda: (closed.append(second_key), original_second_close()))
+    current[:] = [first]
+    transport._resolve(TEST_HOST, 80)
+    assert second_key not in transport._transports
+    assert closed == [first_key, second_key]
+    assert other_pool in transport._transports.values()
     transport.close()
 
 
