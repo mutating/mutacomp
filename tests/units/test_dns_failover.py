@@ -1777,6 +1777,7 @@ def test_transport_tries_the_next_address_after_a_retryable_response(status, tmp
     assert attempts == ['192.0.2.1', '192.0.2.2']
     assert cache.preferred(TEST_HOST) == '192.0.2.2'
     assert first.responses[0].is_closed
+    assert transport._active_transports == {}
     transport.close()
 
 

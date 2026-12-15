@@ -2043,6 +2043,7 @@ class MutacompIsolate(AbstractIsolate):
 
         try:
             try:
+                command.encode('utf-8')
                 reply = self._lease.request('commands', key=uuid4().hex, on_possible_send=record_send, payload={
                     'command': command, 'shell': settings.shell, 'cwd': settings.cwd,
                     'env': settings.env, 'timeout_seconds': settings.command_timeout,

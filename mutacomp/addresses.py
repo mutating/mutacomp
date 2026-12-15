@@ -610,12 +610,8 @@ class AddressTransport(httpx.BaseTransport):
                 except BaseException:
                     self._release_transport(transport_key)
                     raise
-                released = False
                 def release_transport(selected_key: str = transport_key) -> None:
-                    nonlocal released
-                    if not released:
-                        released = True
-                        self._release_transport(selected_key)
+                    self._release_transport(selected_key)
                 deadline_stream = _response_deadline_stream(response)
                 read_timeout = cast(Optional[float], timeout.get('read'))
                 if deadline_stream is not None and read_timeout is not None:

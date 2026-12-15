@@ -89,6 +89,12 @@ def tracked_leases(monkeypatch):
     return leases
 
 
+def test_non_utf8_command_is_rejected_before_submission(configured, api_stub):
+    with configured.scope as isolate, pytest.raises(UnicodeEncodeError):
+        isolate.run('\ud800')
+    assert not any(request.method == 'POST' and request.url.path.endswith('/commands') for request in api_stub.requests)
+
+
 def test_shared_callback_uncertainty_clears_after_it_finishes():
     callback = _CommandUncertainty(unconfirmed=True)
     first = _CommandUncertainty(callbacks=frozenset((callback,)))
