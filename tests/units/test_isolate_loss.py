@@ -103,12 +103,17 @@ def test_foreign_process_isolate_operations_and_cleanup_are_local_only(configure
     isolate = scope.__enter__()
     path = f'/v1/isolates/{api_stub.isolate_id}'
     original_api = isolate._api
+    original_isolate_pid = isolate._pid
     closed = []
     isolate._api = SimpleNamespace(close=lambda: closed.append('api'))
-    isolate._owns_process = lambda: False
+    isolate._pid = original_isolate_pid + 1
     try:
-        with pytest.raises(IsolateClosedError):
-            isolate.run('work')
+        for operation in (
+            lambda: isolate.run('work'), isolate.read, isolate.get_benchmarks,
+            lambda: isolate.install('package'),
+        ):
+            with pytest.raises(IsolateClosedError):
+                operation()
         lease = isolate._lease
         original_pid = lease._pid
         lease._pid = original_pid + 1
@@ -122,7 +127,7 @@ def test_foreign_process_isolate_operations_and_cleanup_are_local_only(configure
         assert not any(request.method == 'DELETE' and request.url.path == path for request in api_stub.requests)
     finally:
         isolate._api = original_api
-        del isolate._owns_process
+        isolate._pid = original_isolate_pid
         isolate._closed = False
         isolate.kill()
 
@@ -132,35 +137,66 @@ def test_scope_cleanup_in_a_foreign_process_does_not_delete_the_parent_isolate(c
     isolate = scope.__enter__()
     path = f'/v1/isolates/{api_stub.isolate_id}'
     original_api = isolate._api
+    original_isolate_pid = isolate._pid
     closed = []
     isolate._api = SimpleNamespace(close=lambda: closed.append('api'))
-    isolate._owns_process = lambda: False
+    isolate._pid = original_isolate_pid + 1
     try:
         scope.__exit__(None, None, None)
         assert closed == ['api']
         assert not any(request.method == 'DELETE' and request.url.path == path for request in api_stub.requests)
     finally:
         isolate._api = original_api
-        del isolate._owns_process
+        isolate._pid = original_isolate_pid
         isolate._closed = False
         isolate.kill()
 
 
 @pytest.mark.skipif(not hasattr(os, 'fork'), reason='fork is required')
 @pytest.mark.filterwarnings('ignore:This process.*:DeprecationWarning')
-def test_forked_child_does_not_delete_the_parent_isolate(configured, api_stub):
+def test_forked_child_does_not_touch_the_parent_isolate(configured, api_stub):
     path = f'/v1/isolates/{api_stub.isolate_id}'
     with configured.scope as isolate:
+        read_fd, write_fd = os.pipe()
         pid = os.fork()
         if pid == 0:
+            os.close(read_fd)
             try:
-                isolate.kill()
-            except BaseException:  # noqa: BLE001 - child reports failure through its exit code.
-                os._exit(2)
-            os._exit(0)
+                before = len(api_stub.requests)
+                outcome = 'ran'
+                try:
+                    isolate.run('child work')
+                except IsolateClosedError:
+                    outcome = 'closed'
+                except BaseException:  # noqa: BLE001 - reported to the parent as an outcome.
+                    outcome = 'error'
+                try:
+                    isolate.kill()
+                except BaseException:  # noqa: BLE001 - reported to the parent as an outcome.
+                    outcome += '-kill-error'
+                requests = [
+                    [request.method, request.url.path] for request in api_stub.requests[before:]
+                ]
+                payload = json.dumps({'outcome': outcome, 'requests': requests}).encode('utf-8')
+            except BaseException:  # noqa: BLE001 - child reports failure through the pipe.
+                payload = b'{\"outcome\": \"error\", \"requests\": []}'
+            try:
+                os.write(write_fd, payload)
+            finally:
+                os.close(write_fd)
+                os._exit(0)
+        os.close(write_fd)
+        response = bytearray()
+        while True:
+            chunk = os.read(read_fd, 4096)
+            if not chunk:
+                break
+            response.extend(chunk)
+        os.close(read_fd)
         _, status = os.waitpid(pid, 0)
         assert os.WIFEXITED(status)
         assert os.WEXITSTATUS(status) == 0
+        assert json.loads(response.decode('utf-8')) == {'outcome': 'closed', 'requests': []}
         assert not any(request.method == 'DELETE' and request.url.path == path for request in api_stub.requests)
 
 
@@ -2725,6 +2761,29 @@ def test_setup_wraps_external_errors_despite_an_active_token_callback(configured
             cleanup.uncertainty = original_uncertainty
             isolate._setting_up = original_setting_up
             isolate._scope_reports = original_scope
+
+
+def test_direct_isolate_keeps_active_callback_work_as_unconfirmed(configured, api_stub):
+    """A raw isolate outside scope setup must still block retry while a token callback is active."""
+    isolate = configured.get(b'state')
+    try:
+        assert isolate._scope_reports is None
+        assert not isolate._setting_up
+        assert not isolate._defer_scope_retry()
+        cleanup = isolate._lease.cleanup
+        original_uncertainty = cleanup.uncertainty
+        callback = _CommandUncertainty(callback_unconfirmed=None)
+        cleanup.uncertainty = _CommandUncertainty(callbacks=frozenset((callback,)))
+        error = IsolateLostError('An earlier isolate expired.')
+        try:
+            with pytest.raises(IsolateUnavailableError) as caught:
+                isolate._check_chain_interruption((result(api_stub),), error)
+            assert type(caught.value) is IsolateUnavailableError
+            assert caught.value.__cause__ is error
+        finally:
+            cleanup.uncertainty = original_uncertainty
+    finally:
+        isolate.kill()
 
 
 def test_a_caller_exception_during_allocation_cannot_be_unwrapped_as_current_setup_loss(configured):

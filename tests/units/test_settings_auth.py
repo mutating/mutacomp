@@ -97,6 +97,8 @@ def test_settings_accept_valid_boundaries():
     assert {field: getattr(settings, field) for field in values} == values
     assert Settings(cpu=0.001).cpu == 0.001
     assert Settings(cwd='dir..name').cwd == 'dir..name'
+    assert Settings(cwd='sub/dir').cwd == 'sub/dir'
+    assert Settings(cwd='./sub/dir').cwd == './sub/dir'
     env_max = {f'K{index:03d}': 'v' for index in range(100)}
     assert Settings(env=env_max).env == env_max
     key_max = {'K' * 200: 'v'}

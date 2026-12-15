@@ -1327,6 +1327,7 @@ def test_deadline_stream_bounds_reads_and_delegates(monkeypatch):
     assert stream.get_extra_info('socket') == 'socket'
     wrapped = stream.start_tls(ssl.create_default_context(), 'api.mutacomp.test', 1.0)
     assert isinstance(wrapped, addresses_module._DeadlineStream)
+    assert calls[-1] == ('start_tls', 'api.mutacomp.test', 1.0)
     stream.close()
     assert ('close',) in calls
 
@@ -2207,6 +2208,7 @@ def test_transport_closes_a_held_response_before_an_unexpected_error(tmp_path, m
     with pytest.raises(RuntimeError):
         transport.handle_request(httpx.Request('GET', 'http://api.mutacomp.test/v1'))
     assert first.responses[0].is_closed
+    assert transport._active_transports == {}
     transport.close()
 
 
