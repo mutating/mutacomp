@@ -172,6 +172,9 @@ class _MutacompScope(ContextIsolateManager):
         if self.isolate is None:
             return super().__exit__(exc_type, exc_value, traceback)
         isolate = cast(MutacompIsolate, self.isolate)
+        if not isolate._owns_process():
+            isolate.kill()
+            return None
         work = isolate._callback_work
         scope = isolate._scope_reports
         selected = None

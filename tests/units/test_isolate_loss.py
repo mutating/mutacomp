@@ -139,9 +139,11 @@ def test_scope_cleanup_in_a_foreign_process_does_not_delete_the_parent_isolate(c
     isolate = scope.__enter__()
     path = f'/v1/isolates/{api_stub.isolate_id}'
     original_api = isolate._api
+    original_work = isolate._callback_work
     original_isolate_pid = isolate._pid
     closed = []
     isolate._api = SimpleNamespace(close=lambda: closed.append('api'))
+    isolate._callback_work = None
     isolate._pid = original_isolate_pid + 1
     try:
         scope.__exit__(None, None, None)
@@ -149,6 +151,7 @@ def test_scope_cleanup_in_a_foreign_process_does_not_delete_the_parent_isolate(c
         assert not any(request.method == 'DELETE' and request.url.path == path for request in api_stub.requests)
     finally:
         isolate._api = original_api
+        isolate._callback_work = original_work
         isolate._pid = original_isolate_pid
         isolate._closed = False
         isolate.kill()
@@ -158,7 +161,8 @@ def test_scope_cleanup_in_a_foreign_process_does_not_delete_the_parent_isolate(c
 @pytest.mark.filterwarnings('ignore:This process.*:DeprecationWarning')
 def test_forked_child_does_not_touch_the_parent_isolate(configured, api_stub):
     path = f'/v1/isolates/{api_stub.isolate_id}'
-    with configured.scope as isolate:
+    scope = configured.scope(state=b'state')
+    with scope as isolate:
         read_fd, write_fd = os.pipe()
         pid = os.fork()
         if pid == 0:
@@ -172,6 +176,7 @@ def test_forked_child_does_not_touch_the_parent_isolate(configured, api_stub):
                     outcome = 'closed'
                 except BaseException:  # noqa: BLE001 - reported to the parent as an outcome.
                     outcome = 'error'
+                scope.__exit__(None, None, None)
                 try:
                     isolate.kill()
                 except BaseException:  # noqa: BLE001 - reported to the parent as an outcome.
