@@ -77,6 +77,8 @@ class _ResultStream(httpx.SyncByteStream):
         try:
             yield from self.stream
         except BaseException:
+            with suppress(Exception):
+                self.stream.close()
             self._release_resources()
             self._finish(False)
             raise
@@ -582,6 +584,8 @@ class AddressTransport(httpx.BaseTransport):
         remaining_budget = cast(Optional[float], timeout.get('connect'))
         last_error: Optional[httpx.TransportError] = None
         last_response: Optional[httpx.Response] = None
+        last_deadline_stream: Optional[_DeadlineStream] = None
+        last_read_timeout: Optional[float] = None
         try:
             for index, record in enumerate(records):
                 started_at = time.perf_counter()
@@ -624,6 +628,8 @@ class AddressTransport(httpx.BaseTransport):
                                 last_response.close()
                         response.stream = _ResultStream(cast(httpx.SyncByteStream, response.stream), None, deadline_stream=deadline_stream, release_transport=release_transport)
                         last_response = response
+                        last_deadline_stream = deadline_stream
+                        last_read_timeout = read_timeout
                         if request.method in SAFE_METHODS:
                             continue
                         return response
@@ -658,6 +664,8 @@ class AddressTransport(httpx.BaseTransport):
                 cast(Dict[str, object], response.extensions)[ADDRESS_FINISH_EXTENSION] = finish
                 return response
             if last_response is not None:
+                if last_deadline_stream is not None and last_read_timeout is not None:
+                    last_deadline_stream.deadline = time.perf_counter() + last_read_timeout
                 return last_response
             if last_error is not None:
                 raise last_error

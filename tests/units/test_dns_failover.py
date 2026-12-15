@@ -1198,9 +1198,14 @@ def test_result_stream_releases_deadline_and_transport_on_close():
 
 
 def test_result_stream_releases_resources_after_a_body_error():
+    closed = []
+
     class Broken(httpx.SyncByteStream):
         def __iter__(self):
             raise httpx.ReadError('lost body')
+
+        def close(self):
+            closed.append(True)
 
     deadline = addresses_module._DeadlineStream(SimpleNamespace())
     deadline.deadline = 123.0
@@ -1211,8 +1216,33 @@ def test_result_stream_releases_resources_after_a_body_error():
     )
     with pytest.raises(httpx.ReadError):
         list(stream)
+    assert closed == [True]
     assert deadline.deadline is None
     assert released == [True]
+
+
+def test_transport_rearms_a_preserved_retryable_response_deadline(tmp_path, monkeypatch):
+    cache = AddressCache(tmp_path / 'addresses.json')
+    transport = AddressTransport(cache, lambda _host, _port: [
+        (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, TEST_HOST, ('192.0.2.1', 80)),
+        (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, TEST_HOST, ('192.0.2.2', 80)),
+    ])
+    attempts: List[str] = []
+    monkeypatch.setattr(transport, '_transport', fake_transport({
+        '192.0.2.1': FakeTransport(None, attempts, '192.0.2.1', status=503),
+        '192.0.2.2': FakeTransport(httpx.ConnectTimeout('headers stalled'), attempts, '192.0.2.2'),
+    }))
+    deadline = addresses_module._DeadlineStream(SimpleNamespace())
+    monkeypatch.setattr(addresses_module, '_response_deadline_stream', lambda _response: deadline)
+    ticks = iter((0.0, 1.0, 2.0, 3.0))
+    monkeypatch.setattr(addresses_module.time, 'perf_counter', lambda: next(ticks, 3.0))
+    request = httpx.Request('GET', 'http://api.mutacomp.test/v1', extensions={'timeout': {'read': 1.0}})
+    response = transport.handle_request(request)
+    assert response.status_code == 503
+    assert deadline.deadline == 4.0
+    assert response.read() == b'{}'
+    assert transport._active_transports == {}
+    transport.close()
 
 
 def test_address_backend_connects_and_supports_local_options():
