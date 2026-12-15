@@ -14,6 +14,7 @@ from email.utils import format_datetime
 from io import BytesIO
 from pathlib import Path
 from tarfile import open as open_tar
+from types import SimpleNamespace
 from uuid import uuid4
 
 import httpx
@@ -244,6 +245,44 @@ def test_api_timestamps_accept_arbitrary_fractional_precision(value, microsecond
     assert timestamp.microsecond == microsecond
     assert timestamp.hour == hour
     assert timestamp.tzinfo == timezone.utc
+
+
+@pytest.mark.parametrize('excluded', [False, True])
+def test_windows_directory_junction_is_rejected_or_excluded(excluded, tmp_path, monkeypatch):
+    root = tmp_path / 'JunctionRoot'
+    junction = root / 'junction'
+    junction.mkdir(parents=True)
+    (junction / 'outside.txt').write_text('outside')
+    original_lstat = Path.lstat
+
+    def fake_lstat(self):
+        info = original_lstat(self)
+        if self == junction:
+            return SimpleNamespace(st_mode=info.st_mode, st_file_attributes=0x400, st_reparse_tag=0xA0000003)
+        return info
+
+    monkeypatch.setattr(Path, 'lstat', fake_lstat)
+    manager = MutacompManager(root, exclude=['junction/'] if excluded else None)
+    if excluded:
+        with open_tar(fileobj=BytesIO(manager.read())) as archive:
+            assert archive.getnames() == []
+    else:
+        with pytest.raises(StateError, match='junction'):
+            manager.read()
+
+
+def test_windows_reparse_entry_reported_as_file_is_rejected(tmp_path, monkeypatch):
+    root = tmp_path / 'ReparseRoot'
+    root.mkdir()
+    junction = root / 'junction'
+    monkeypatch.setattr(os, 'walk', lambda *_args, **_kwargs: iter([(str(root), [], ['junction'])]))
+    original_lstat = Path.lstat
+    monkeypatch.setattr(Path, 'lstat', lambda self: (
+        SimpleNamespace(st_mode=stat.S_IFDIR, st_file_attributes=0x400, st_reparse_tag=0xA0000003)
+        if self == junction else original_lstat(self)
+    ))
+    with pytest.raises(StateError, match='junction'):
+        MutacompManager(root).read()
 
 
 @pytest.mark.parametrize('mode', ['file', 'header', 'padding'])
