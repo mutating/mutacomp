@@ -26,7 +26,7 @@ class MutacompResult(SimpleRunResult):
 class Status:
     server_connected: bool
     server_ready: bool
-    token_available: bool
+    token_available: Optional[bool]
     token_valid: Optional[bool]
     token_source: Optional[str] = None
     error: Optional[str] = None

@@ -32,7 +32,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         status = manager.status()
         connection = 'connected' if status.server_connected else 'disconnected'
         readiness = 'ready' if status.server_ready else 'not ready'
-        if not status.token_available:
+        if status.token_available is None:
+            credential = 'unknown availability'
+        elif not status.token_available:
             credential = 'missing'
         elif status.token_valid is None:
             credential = 'unknown validity'

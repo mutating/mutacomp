@@ -436,7 +436,7 @@ class AddressTransport(httpx.BaseTransport):
             self._transports = {}
             for transport in transports.values():
                 pool = cast(Optional[object], getattr(transport, '_pool', None))
-                connections = cast(Iterable[object], getattr(pool, '_connections', ()))
+                connections = cast(Iterable[object], getattr(pool, 'connections', ()))
                 for connection in list(connections):
                     stream = _connection_stream(connection)
                     if stream is not None:

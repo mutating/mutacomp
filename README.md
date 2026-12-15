@@ -141,7 +141,7 @@ Checks server connectivity/readiness and token availability/validity without pro
 
 Exit status is **0** only when the server is ready and the token is accepted; **1** otherwise. A failed network request, unavailable endpoint, malformed reply, or server error means token validity is **unknown**. A 401/403 means the token is invalid or lacks permissions. A health response can prove connectivity while reporting that the server is not ready. Invalid CLI usage exits **2**.
 
-The corresponding programmatic method `manager.status()` returns a `Status` value with `server_connected`, `server_ready`, `token_available`, `token_valid` (`True`, `False`, or `None`), `token_source`, and `error`.
+The corresponding programmatic method `manager.status()` returns a `Status` value with `server_connected`, `server_ready`, `token_available` (`True`, `False`, or `None` when the keyring is unreadable), `token_valid` (`True`, `False`, or `None`), `token_source`, and `error`.
 
 ## Credentials
 

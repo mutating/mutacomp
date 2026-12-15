@@ -922,8 +922,9 @@ def test_transport_closes_inherited_pool_sockets_after_a_fork(tmp_path, monkeypa
         _network_stream = None
 
     class Pool:
-        def __init__(self):
-            self._connections = [Connection(), NestedConnection(), EmptyConnection()]
+        @property
+        def connections(self):
+            return [Connection(), NestedConnection(), EmptyConnection()]
 
     inherited = FakeTransport(None, [], 'inherited')
     inherited._pool = Pool()

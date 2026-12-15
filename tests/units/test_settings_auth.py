@@ -400,6 +400,11 @@ def test_status_reports_unknown_auth_validity_separately(failure, configured, ap
         api_stub.routes['GET', '/v1/auth/check'] = response
     status = configured.status()
     assert status.token_valid is (False if failure == 'bad_token' else None)
+    if failure == 'keyring':
+        assert status.token_available is None
+        assert status.token_source == 'keyring'
+    else:
+        assert status.token_available is True
     assert status.error
     assert 'private' not in status.error
     assert all(client.is_closed for client in api_stub.clients)

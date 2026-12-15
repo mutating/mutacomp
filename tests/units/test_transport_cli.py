@@ -376,6 +376,16 @@ def test_cli_status_reports_uncertainty_and_errors(status, expected, monkeypatch
         assert error in output
 
 
+def test_cli_status_reports_an_unreadable_keyring_as_unknown(monkeypatch, capsys):
+    error = 'Could not read MUTACOMP_TOKEN from keyring.'
+    monkeypatch.setattr(MutacompManager, 'status', lambda _self: Status(True, False, None, None, 'keyring', error))
+    assert main(['status']) == 1
+    output = capsys.readouterr().out
+    assert 'Token: unknown availability (keyring)' in output.splitlines()
+    assert error in output
+    assert 'Token: missing' not in output
+
+
 def test_cli_cancellation_is_concise(monkeypatch, capsys):
     def abort(_self):
         raise AuthenticationCancelledError('cancelled')

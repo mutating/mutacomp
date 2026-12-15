@@ -398,7 +398,7 @@ class MutacompManager(AbstractManager):
 
     def status(self) -> Status:
         connected, ready = False, False
-        available = False
+        available: Optional[bool] = False
         valid: Optional[bool] = None
         source: Optional[str] = None
         error: Optional[str] = None
@@ -435,5 +435,7 @@ class MutacompManager(AbstractManager):
             valid = False
             error = str(failure)
         except KeyringError as failure:
+            available = None
+            source = 'keyring'
             error = str(failure)
         return Status(connected, ready, available, valid, source, error)
