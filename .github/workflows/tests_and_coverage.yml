@@ -113,7 +113,8 @@ jobs:
     - name: Verify the installed wheel is typed
       shell: bash
       run: |
-        "$RUNNER_TEMP/mutacomp-wheel/bin/python" -c "import pathlib, mutacomp; marker = pathlib.Path(mutacomp.__file__).with_name('py.typed'); assert marker.is_file(), marker"
+        cd "$RUNNER_TEMP"
+        "$RUNNER_TEMP/mutacomp-wheel/bin/python" -c "import pathlib, sys, mutacomp; location = pathlib.Path(mutacomp.__file__).resolve(); assert location.is_relative_to(pathlib.Path(sys.prefix).resolve()), location; marker = location.with_name('py.typed'); assert marker.is_file(), marker"
 
     - name: Run e2e against the installed wheel
       shell: bash

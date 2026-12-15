@@ -99,7 +99,9 @@ def test_internal_symlinks_remain_portable(tmp_path, absolute, nested, target_ki
             names.add('nested')
         if target_kind == 'directory':
             names.add('target/data')
-        assert set(archive.getnames()) == names
+        archive_names = archive.getnames()
+        assert len(archive_names) == len(set(archive_names))
+        assert set(archive_names) == names
 
 
 def test_symlink_component_names_use_the_on_disk_case(tmp_path):
@@ -175,6 +177,9 @@ def test_exclusions_normalize_case_and_unicode():
     normalized = _exclusion_spec(['Café.txt'], False)
     assert _matches(normalized, 'Cafe\u0301.txt', False, False)
     assert not _matches(normalized, 'café.txt', False, False)
+    decomposed = _exclusion_spec(['Cafe\u0301.txt'], False)
+    assert _matches(decomposed, 'Café.txt', False, False)
+    assert _matches(decomposed, 'Cafe\u0301.txt', False, False)
 
 
 def test_case_insensitive_probe_is_best_effort(monkeypatch):
@@ -198,15 +203,28 @@ def test_exclusions_match_host_case_aliases(tmp_path):
     assert 'keep.txt' in names
 
 
-def test_exclusions_match_host_unicode_aliases(tmp_path):
+@pytest.mark.parametrize('pattern', ['Café.txt', 'Cafe\u0301.txt'])
+def test_exclusions_match_host_unicode_aliases(pattern, tmp_path):
     root = tmp_path / 'UnicodeRoot'
     root.mkdir()
     (root / 'Café.txt').write_text('unicode')
     (root / 'keep.txt').write_text('keep')
     if not (root / 'Cafe\u0301.txt').exists():
         pytest.skip('A normalization-insensitive filesystem is required')
-    with open_tar(fileobj=BytesIO(MutacompManager(root, exclude=['Café.txt']).read())) as archive:
+    with open_tar(fileobj=BytesIO(MutacompManager(root, exclude=[pattern]).read())) as archive:
         assert set(archive.getnames()) == {'keep.txt'}
+
+
+def test_excluded_descendants_of_included_directories_are_not_archived(tmp_path):
+    root = tmp_path / 'NestedExclusions'
+    keep = root / 'keep'
+    keep.mkdir(parents=True)
+    (keep / 'included.txt').write_text('included')
+    (keep / 'secret.txt').write_text('secret')
+    with open_tar(fileobj=BytesIO(MutacompManager(root, exclude=['keep/secret.txt']).read())) as archive:
+        names = archive.getnames()
+    assert names == ['keep', 'keep/included.txt']
+    assert len(names) == len(set(names))
 
 
 @pytest.mark.parametrize(('value', 'microsecond', 'hour'), [

@@ -164,6 +164,31 @@ def test_stream_silencing_handles_a_noncallable_descriptor(monkeypatch):
     assert calls == []
 
 
+def test_stream_silencing_suppresses_cleanup_errors(monkeypatch):
+    closed = []
+
+    def failing_close(descriptor):
+        closed.append(descriptor)
+        raise OSError('close failed')
+
+    monkeypatch.setattr(streams_module, 'os', SimpleNamespace(
+        devnull=os.devnull, O_WRONLY=os.O_WRONLY,
+        open=lambda *_args, **_kwargs: 5,
+        dup2=lambda *_args: (_ for _ in ()).throw(OSError('dup failed')),
+        close=failing_close,
+    ))
+
+    class Broken:
+        def write(self, _text):
+            raise BrokenPipeError
+
+        def fileno(self):
+            return 1_000_000
+
+    assert not streams_module.write(Broken(), 'ignored')
+    assert closed == [5]
+
+
 def test_stream_silencing_keeps_a_reused_descriptor_open(monkeypatch):
     calls = []
     monkeypatch.setattr(streams_module.os, 'open', lambda *_args, **_kwargs: 7)
@@ -298,7 +323,9 @@ def test_cli_status_has_failure_exit_code_without_prompt(capsys):
 def test_cli_init_reports_noninteractive_failure_without_traceback(capsys):
     """CLI errors are concise and never invoke an echoed fallback."""
     assert main(['init']) == 1
-    assert 'Traceback' not in capsys.readouterr().err
+    error = capsys.readouterr().err
+    assert 'A terminal with hidden input is required for mutacomp init.' in error
+    assert 'Traceback' not in error
 
 
 @pytest.mark.parametrize('args', [[], ['unknown'], ['status', '--unknown']])

@@ -89,15 +89,46 @@ def tracked_leases(monkeypatch):
     return leases
 
 
+class WatchedToken(SimpleToken):
+    def __init__(self):
+        super().__init__()
+        self.checks = 0
+
+    def __bool__(self):
+        self.checks += 1
+        return super().__bool__()
+
+
 def test_non_utf8_command_is_rejected_before_submission(configured, api_stub):
+    token = WatchedToken()
     with configured.scope as isolate:
         with pytest.raises(UnicodeEncodeError):
-            isolate.run('\ud800')
+            isolate.run('\ud800', token=token)
+        assert token.checks == 0
         assert not isolate._lease.stop.is_set()
         assert isolate._lease._error is None
         assert isolate.run('valid').success
     commands = [request for request in api_stub.requests if request.method == 'POST' and request.url.path.endswith('/commands')]
     assert [request.content for request in commands] == [b'{"command":"valid","shell":false,"cwd":".","env":{},"timeout_seconds":3600}']
+
+
+@pytest.mark.parametrize(('field', 'value'), [
+    ('cwd', '\ud800'), ('image', '\ud800'), ('env', {'KEY': '\ud800'}),
+])
+def test_non_utf8_settings_are_rejected_before_submission(field, value, configured):
+    with configured.scope as isolate:
+        original = getattr(configured.settings, field)
+        configured.settings.__values__[field] = value
+        try:
+            token = WatchedToken()
+            with pytest.raises(UnicodeEncodeError):
+                isolate.run('valid', token=token)
+            assert token.checks == 0
+            assert not isolate._lease.stop.is_set()
+            assert isolate._lease._error is None
+        finally:
+            configured.settings.__values__[field] = original
+        assert isolate.run('valid').success
 
 
 def test_shared_callback_uncertainty_clears_after_it_finishes():

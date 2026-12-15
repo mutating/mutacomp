@@ -21,6 +21,7 @@ class Terminal:
         self.process = subprocess.Popen(
             [sys.executable, '-m', 'mutacomp', 'init'], env=environment,
             stdin=self.slave, stdout=self.slave, stderr=self.slave,
+            start_new_session=True,
         )
         self.output = b''
         self.position = 0

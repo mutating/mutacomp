@@ -44,18 +44,30 @@ def test_settings_defaults_and_skelet_sources(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(('field', 'value'), [
-    ('cpu', 0.0), ('cpu', float('nan')), ('cpu', 1001.0), ('cpu', 0.0001),
-    ('ram', -1.0), ('disk', float('inf')), ('command_timeout', 0),
-    ('command_timeout', 86401), ('poll_interval', 0.0), ('operation_timeout', -1.0),
-    ('request_timeout', float('inf')), ('retry_attempts', 0), ('retry_backoff', -1.0),
+    ('cpu', 0.0), ('cpu', float('nan')), ('cpu', 1001.0), ('cpu', 0.0001), ('cpu', True),
+    ('ram', -1.0), ('ram', True), ('ram', 2 ** 30 + 1), ('disk', float('inf')), ('disk', True), ('disk', 2 ** 30 + 1),
+    ('command_timeout', 0), ('command_timeout', 86401), ('poll_interval', 0.0), ('poll_interval', True),
+    ('operation_timeout', -1.0), ('operation_timeout', True), ('cancellation_timeout', True),
+    ('renew_interval', True), ('request_timeout', float('inf')), ('request_timeout', True),
+    ('retry_attempts', 0), ('retry_attempts', 11), ('retry_backoff', -1.0), ('retry_backoff', True), ('retry_backoff', 10.0001),
     ('max_artifact_bytes', 0), ('cwd', '../outside'), ('cwd', '/absolute'),
-    ('env', {'bad=name': 'x'}), ('api_url', 'file:///tmp/api'),
+    ('env', {'bad=name': 'x'}), ('api_url', 'file:///tmp/api'), ('api_url', 'http://host:0/v1'),
     ('api_url', 'https://user:password@example.com/v1'), ('api_url', 'https://host/v1?token=secret'),
 ])
 def test_settings_reject_invalid_values(field, value):
     """Reject values before they produce invalid requests or unbounded waits."""
     with pytest.raises((TypeError, ValueError)):
         Settings(**{field: value})
+
+
+def test_settings_accept_valid_boundaries():
+    values = {
+        'cpu': 1000.0, 'ram': 1 / 1024 ** 3, 'disk': 2 ** 30, 'command_timeout': 86400,
+        'request_timeout': 86400, 'poll_interval': 86400, 'operation_timeout': 86400,
+        'cancellation_timeout': 86400, 'renew_interval': 86400, 'retry_attempts': 10, 'retry_backoff': 10.0,
+    }
+    settings = Settings(**values)
+    assert {field: getattr(settings, field) for field in values} == values
 
 
 def test_manager_construction_and_read_do_not_resolve_credentials(clean_environment, tmp_path, api_stub):
