@@ -59,9 +59,11 @@ class _ResultStream(httpx.SyncByteStream):
         self.completed = False
         self.finished = False
 
-    def _release_resources(self) -> None:
+    def _clear_deadline(self) -> None:
         if self.deadline_stream is not None:
-            self.deadline_stream.deadline = None
+            self.deadline_stream.clear()
+
+    def _release_transport_slot(self) -> None:
         if self.release_transport is not None and not self.released_transport:
             self.released_transport = True
             self.release_transport()
@@ -77,18 +79,20 @@ class _ResultStream(httpx.SyncByteStream):
         try:
             yield from self.stream
         except BaseException:
+            self._clear_deadline()
             with suppress(Exception):
                 self.stream.close()
-            self._release_resources()
+            self._release_transport_slot()
             self._finish(False)
             raise
         self.completed = True
 
     def close(self) -> None:
         try:
+            self._clear_deadline()
             self.stream.close()
         finally:
-            self._release_resources()
+            self._release_transport_slot()
             if self.auto_finish:
                 if self.started:
                     self._finish(self.completed)
@@ -319,8 +323,15 @@ class _DeadlineStream(httpcore.NetworkStream):
     def __init__(self, stream: httpcore.NetworkStream) -> None:
         self.stream = stream
         self.deadline: Optional[float] = None
+        self.request_written_at: Optional[float] = None
+
+    def clear(self) -> None:
+        self.deadline = None
+        self.request_written_at = None
 
     def read(self, max_bytes: int, timeout: Optional[float] = None) -> bytes:
+        if self.deadline is None and self.request_written_at is not None and timeout is not None:
+            self.deadline = self.request_written_at + timeout
         if self.deadline is not None:
             remaining = self.deadline - time.perf_counter()
             if remaining <= 0:
@@ -329,6 +340,7 @@ class _DeadlineStream(httpcore.NetworkStream):
         return self.stream.read(max_bytes, timeout)
 
     def write(self, buffer: bytes, timeout: Optional[float] = None) -> None:
+        self.request_written_at = time.perf_counter()
         self.stream.write(buffer, timeout)
 
     def close(self) -> None:
@@ -595,6 +607,8 @@ class AddressTransport(httpx.BaseTransport):
         last_response: Optional[httpx.Response] = None
         last_deadline_stream: Optional[_DeadlineStream] = None
         last_read_timeout: Optional[float] = None
+        current_response: Optional[httpx.Response] = None
+        current_transport_key: Optional[str] = None
         try:
             for index, record in enumerate(records):
                 started_at = time.perf_counter()
@@ -619,6 +633,8 @@ class AddressTransport(httpx.BaseTransport):
                 except BaseException:
                     self._release_transport(transport_key)
                     raise
+                current_response = response
+                current_transport_key = transport_key
                 def release_transport(selected_key: str = transport_key) -> None:
                     self._release_transport(selected_key)
                 deadline_stream = _response_deadline_stream(response)
@@ -635,6 +651,8 @@ class AddressTransport(httpx.BaseTransport):
                         last_response = response
                         last_deadline_stream = deadline_stream
                         last_read_timeout = read_timeout
+                        current_response = None
+                        current_transport_key = None
                         if request.method in SAFE_METHODS:
                             continue
                         return response
@@ -651,6 +669,8 @@ class AddressTransport(httpx.BaseTransport):
                         release_transport=release_transport,
                     )
                     cast(Dict[str, object], response.extensions)[ADDRESS_FINISH_EXTENSION] = finish_error
+                    current_response = None
+                    current_transport_key = None
                     return response
                 if last_response is not None:
                     with suppress(Exception):
@@ -667,6 +687,8 @@ class AddressTransport(httpx.BaseTransport):
                     release_transport=release_transport,
                 )
                 cast(Dict[str, object], response.extensions)[ADDRESS_FINISH_EXTENSION] = finish
+                current_response = None
+                current_transport_key = None
                 return response
             if last_response is not None:
                 if last_deadline_stream is not None and last_read_timeout is not None:
@@ -676,6 +698,12 @@ class AddressTransport(httpx.BaseTransport):
                 raise last_error
             raise httpx.ConnectTimeout('The connect budget was exhausted.')
         except BaseException:
+            if current_response is not None:
+                wrapped = isinstance(current_response.stream, _ResultStream)
+                with suppress(Exception):
+                    current_response.close()
+                if not wrapped and current_transport_key is not None:
+                    self._release_transport(current_transport_key)
             if last_response is not None:
                 with suppress(Exception):
                     last_response.close()

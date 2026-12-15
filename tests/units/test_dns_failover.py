@@ -213,6 +213,51 @@ class SlowHeaderServer:
         self.thread.join(1)
 
 
+class SlowHeadersServer:
+    """Trickle header lines within the per-read timeout but past the total budget."""
+
+    def __init__(self) -> None:
+        self.socket = socket.socket()
+        self.socket.bind((ALIVE_ADDRESS, 0))
+        self.socket.listen()
+        self.socket.settimeout(0.1)
+        self.port = self.socket.getsockname()[1]
+        self.closed = threading.Event()
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
+
+    def _serve(self) -> None:
+        while not self.closed.is_set():
+            try:
+                connection, _ = self.socket.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            with connection:
+                connection.settimeout(1)
+                try:
+                    request = b''
+                    while b'\r\n\r\n' not in request:
+                        chunk = connection.recv(4096)
+                        if not chunk:
+                            return
+                        request += chunk
+                    connection.sendall(b'HTTP/1.1 200 OK\r\n')
+                    for index in range(40):
+                        if self.closed.wait(0.05):
+                            return
+                        connection.sendall(('X-Slow-%d: value\r\n' % index).encode('ascii'))
+                    connection.sendall(b'Content-Length: 2\r\nConnection: close\r\n\r\n{}')
+                except OSError:
+                    return
+
+    def close(self) -> None:
+        self.closed.set()
+        self.socket.close()
+        self.thread.join(1)
+
+
 class TLSServer:
     """A local HTTPS server with a certificate for TEST_HOST."""
 
@@ -286,6 +331,15 @@ def auth_server():
 @pytest.fixture
 def reset_server():
     server = ResetServer()
+    try:
+        yield server
+    finally:
+        server.close()
+
+
+@pytest.fixture
+def slow_headers_server():
+    server = SlowHeadersServer()
     try:
         yield server
     finally:
@@ -1172,6 +1226,32 @@ def test_deadline_stream_bounds_reads_and_delegates(monkeypatch):
     assert ('close',) in calls
 
 
+def test_deadline_stream_bounds_header_reads_after_the_request_write(monkeypatch):
+    clock = [10.0]
+    monkeypatch.setattr(addresses_module.time, 'perf_counter', lambda: clock[0])
+    calls = []
+
+    class Inner:
+        def write(self, buffer, timeout=None):
+            calls.append(('write', buffer, timeout))
+
+        def read(self, max_bytes, timeout=None):
+            calls.append(('read', max_bytes, timeout))
+            return b'header'
+
+    stream = addresses_module._DeadlineStream(Inner())
+    stream.write(b'GET / HTTP/1.1\r\n\r\n', 1.0)
+    clock[0] = 10.4
+    assert stream.read(4, 1.0) == b'header'
+    assert calls[-1] == ('read', 4, pytest.approx(0.6))
+    clock[0] = 11.0
+    with pytest.raises(httpcore.ReadTimeout):
+        stream.read(4, 1.0)
+    stream.clear()
+    assert stream.deadline is None
+    assert stream.request_written_at is None
+
+
 def test_response_body_budget_covers_raw_decoder_and_framing(tmp_path, slow_header_server):
     cache = AddressCache(tmp_path / 'addresses.json')
     resolver = lambda _host, _port: records(slow_header_server.port)
@@ -1179,6 +1259,16 @@ def test_response_body_budget_covers_raw_decoder_and_framing(tmp_path, slow_head
     with pytest.raises(ServerUnavailableError):
         check(slow_header_server.port, resolver, cache, request_timeout=0.2)
     assert time.perf_counter() - started < 1.5
+    assert cache.preferred(TEST_HOST) is None
+
+
+def test_response_header_budget_is_absolute(tmp_path, slow_headers_server):
+    cache = AddressCache(tmp_path / 'addresses.json')
+    resolver = lambda _host, _port: records(slow_headers_server.port)
+    started = time.perf_counter()
+    with pytest.raises(ServerUnavailableError):
+        check(slow_headers_server.port, resolver, cache, request_timeout=0.2)
+    assert time.perf_counter() - started < 1.2
     assert cache.preferred(TEST_HOST) is None
 
 
@@ -1220,6 +1310,25 @@ def test_result_stream_releases_deadline_and_transport_on_close():
     assert unread_recording.closed == 1
     assert unread_deadline.deadline is None
     assert unread_released == [True]
+
+
+def test_result_stream_clears_deadline_before_returning_connection_to_pool():
+    deadline = addresses_module._DeadlineStream(SimpleNamespace())
+
+    class ReusingStream(httpx.SyncByteStream):
+        def __iter__(self):
+            yield b'{}'
+
+        def close(self):
+            deadline.deadline = 200.0
+            deadline.request_written_at = 201.0
+
+    stream = addresses_module._ResultStream(ReusingStream(), None, deadline_stream=deadline)
+    deadline.deadline = 100.0
+    deadline.request_written_at = 101.0
+    stream.close()
+    assert deadline.deadline == 200.0
+    assert deadline.request_written_at == 201.0
 
 
 def test_result_stream_releases_resources_after_a_body_error():
@@ -1266,6 +1375,46 @@ def test_transport_rearms_a_preserved_retryable_response_deadline(tmp_path, monk
     assert response.status_code == 503
     assert deadline.deadline == 4.0
     assert response.read() == b'{}'
+    assert transport._active_transports == {}
+    transport.close()
+
+
+def test_transport_closes_response_when_post_header_inspection_fails(tmp_path, monkeypatch):
+    cache = AddressCache(tmp_path / 'addresses.json')
+    transport = AddressTransport(cache, lambda _host, _port: records(80))
+    attempts: List[str] = []
+    first = FakeTransport(None, attempts, '127.0.0.1')
+    monkeypatch.setattr(transport, '_transport', fake_transport({'127.0.0.1': first}))
+    monkeypatch.setattr(addresses_module, '_response_deadline_stream', lambda _response: (_ for _ in ()).throw(RuntimeError('inspection failed')))
+    with pytest.raises(RuntimeError, match='inspection failed'):
+        transport.handle_request(httpx.Request('GET', 'http://api.mutacomp.test/v1'))
+    assert first.responses[0].is_closed
+    assert transport._active_transports == {}
+    transport.close()
+
+
+def test_transport_closes_wrapped_response_when_extension_setup_fails(tmp_path, monkeypatch):
+    cache = AddressCache(tmp_path / 'addresses.json')
+    transport = AddressTransport(cache, lambda _host, _port: records(80))
+    attempts: List[str] = []
+
+    class ExplodingExtensions(dict):
+        def __setitem__(self, _key, _value):
+            raise RuntimeError('extension setup failed')
+
+    class ExtensionFailTransport(FakeTransport):
+        def handle_request(self, _request):
+            self.attempts.append(self.name)
+            response = httpx.Response(200, stream=httpx.ByteStream(b'{}'))
+            response.extensions = ExplodingExtensions()
+            self.responses.append(response)
+            return response
+
+    first = ExtensionFailTransport(None, attempts, '127.0.0.1')
+    monkeypatch.setattr(transport, '_transport', fake_transport({'127.0.0.1': first}))
+    with pytest.raises(RuntimeError, match='extension setup failed'):
+        transport.handle_request(httpx.Request('GET', 'http://api.mutacomp.test/v1'))
+    assert first.responses[0].is_closed
     assert transport._active_transports == {}
     transport.close()
 
