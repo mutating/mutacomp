@@ -40,7 +40,7 @@ from mutacomp import (
     isolate as isolate_module,
     manager as manager_module,
 )
-from mutacomp.api import API, Reply
+from mutacomp.api import API, Reply, isolate_observation
 from mutacomp.errors import (
     APIError,
     CancellationTimeoutError,
@@ -61,7 +61,7 @@ from mutacomp.errors import (
     _LeaseStateUnconfirmedError,
     _LossEvidence,
 )
-from mutacomp.isolate import MutacompIsolate, _Lease
+from mutacomp.isolate import MutacompIsolate, _CommandStatus, _Lease
 from mutacomp.protocol import ISOLATE_LOSS_REASONS, isolate_failure, when
 from tests.units.test_execution import result
 
@@ -377,6 +377,85 @@ def test_repeated_token_polls_do_not_keep_empty_effect_records(configured, api_s
             lease.pending = None
 
     assert not pending.callback_uncertainty.callbacks
+
+
+def test_definitive_delete_rejection_records_no_send_time(configured, api_stub):
+    path = f'/v1/isolates/{api_stub.isolate_id}'
+    api_stub.routes['DELETE', path] = lambda _request: httpx.Response(404)
+    isolate = configured.get(b'state')
+    try:
+        with pytest.raises(APIError):
+            isolate._lease.delete()
+        lease = isolate._lease
+        assert lease._delete_started_at is None
+        receipt = _CommandStatus('completed', 'isolate_deleted', perf_counter(), None, False, None, True)
+        assert isinstance(lease.command_loss(receipt), IsolateLostError)
+    finally:
+        with suppress(Exception):
+            isolate.kill()
+
+
+def test_provisioning_conflict_does_not_prove_lease_expiry(configured, api_stub):
+    path = f'/v1/isolates/{api_stub.isolate_id}'
+    api_stub.routes['POST', '/v1/isolates'] = lambda _request: httpx.Response(202, json=isolate_payload(api_stub))
+    api_stub.routes['POST', f'{path}/commands'] = lambda _request: httpx.Response(
+        409, headers={'Date': SERVER_DATE}, json={'detail': 'Isolate is not ready'},
+    )
+    api_stub.routes['GET', path] = lambda _request: httpx.Response(
+        200, headers={'Date': SERVER_DATE}, json=isolate_payload(api_stub, 'provisioning'),
+    )
+    with configured.scope as isolate, pytest.raises(APIError) as caught:
+        isolate.run('work')
+    assert type(caught.value) is APIError
+
+
+def test_accepted_renewal_supersedes_an_earlier_observed_lease(configured, api_stub):
+    observed_expiry = '2099-01-02T00:00:00Z'
+    renewed_expiry = '2099-01-03T00:00:00Z'
+    path = f'/v1/isolates/{api_stub.isolate_id}'
+    api_stub.routes['POST', f'{path}/renew'] = lambda _request: httpx.Response(
+        200, json=isolate_payload(api_stub, expires_at=renewed_expiry),
+    )
+    with configured.scope as isolate:
+        lease = isolate._lease
+        sent = perf_counter()
+        observation = isolate_observation(
+            Reply(b'{}', {}, sent, sent, sent, sent),
+            {'id': api_stub.isolate_id, 'computer_id': api_stub.computer_id, 'status': 'ready', 'expires_at': observed_expiry},
+        )
+        lease.observe_state(observation)
+        assert lease._observed_lease is not None
+        lease._renew()
+        assert lease.expires_at == when(renewed_expiry)
+        assert lease._observed_lease is None
+        lease.renew_at = float('inf')
+        lease.deadline = perf_counter() - 1
+        assert lease.stop.wait(3)
+        failure = lease.failure
+        assert isinstance(failure, IsolateLeaseExpiredError)
+        assert not isinstance(failure, _LeaseStateUnconfirmedError)
+
+
+def test_lease_expiry_equal_to_server_date_is_confirmed():
+    expiry = when('2026-12-08T12:00:20.000Z')
+    sent, received = perf_counter(), perf_counter() + 0.01
+    reply = Reply(b'{}', {'date': 'Tue, 08 Dec 2026 12:00:20 GMT'}, sent, received, received, sent)
+    observation = isolate_observation(reply, {
+        'id': '00000000-0000-0000-0000-000000000001',
+        'computer_id': '00000000-0000-0000-0000-000000000002',
+        'status': 'ready',
+        'expires_at': expiry.isoformat().replace('+00:00', 'Z'),
+    })
+    assert observation.expiry is not None
+    assert observation.expiry.expires_at == expiry
+
+
+def test_lease_expiry_confirmation_includes_the_exact_boundary():
+    moment = datetime(2026, 12, 8, 12, 0, 20, tzinfo=timezone.utc)
+    expiry = IsolateLeaseExpiredError('The isolate lease expired.')
+    expiry._lease_expires_at = moment
+    assert expiry._confirms_expired_by(moment) is True
+    assert expiry._confirms_expired_by(None) is False
 
 
 def test_simple_token_polling_does_not_open_a_callback_marker(configured, api_stub, monkeypatch):

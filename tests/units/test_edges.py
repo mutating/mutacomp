@@ -40,6 +40,7 @@ from mutacomp.state import (
     _actual_name,
     _case_insensitive,
     _exclusion_spec,
+    _is_windows_reparse_directory,
     _matches,
     _relative_to_root,
 )
@@ -290,6 +291,13 @@ def test_api_timestamps_accept_arbitrary_fractional_precision(value, microsecond
     assert timestamp.microsecond == microsecond
     assert timestamp.hour == hour
     assert timestamp.tzinfo == timezone.utc
+
+
+def test_windows_directory_symlink_tag_is_not_a_junction():
+    symlink = SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_file_attributes=0x400, st_reparse_tag=0xA000000C)
+    junction = SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_file_attributes=0x400, st_reparse_tag=0xA0000003)
+    assert _is_windows_reparse_directory(symlink) is False
+    assert _is_windows_reparse_directory(junction) is True
 
 
 @pytest.mark.parametrize('excluded', [False, True])

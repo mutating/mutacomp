@@ -589,14 +589,15 @@ def test_output_artifact_overrides_inline_preview_and_keeps_binary(stream, confi
         assert getattr(output, stream + '_bytes') == api_stub.content
 
 
-@pytest.mark.parametrize('failure', ['checksum', 'oversize', 'oversize_stream'])
+@pytest.mark.parametrize('failure', ['checksum', 'missing_checksum', 'oversize', 'oversize_stream'])
 def test_invalid_artifact_is_not_returned(failure, configured, api_stub, byte_stream):
-    """Prevent corrupt snapshots or oversized artifacts with valid checksums from being returned."""
+    """Prevent corrupt, unverifiable, or oversized artifacts from being returned."""
     content = b'payload'
     checksum = hashlib.sha256(b'other' if failure == 'checksum' else content).hexdigest()
+    headers = {} if failure == 'missing_checksum' else {'X-Content-SHA256': checksum}
     api_stub.routes['GET', f'/v1/artifacts/{api_stub.artifact_id}/content'] = lambda _request: (
-        httpx.Response(200, stream=byte_stream([content[:4], content[4:]]), headers={'X-Content-SHA256': checksum})
-        if failure == 'oversize_stream' else httpx.Response(200, content=content, headers={'X-Content-SHA256': checksum})
+        httpx.Response(200, stream=byte_stream([content[:4], content[4:]]), headers=headers)
+        if failure == 'oversize_stream' else httpx.Response(200, content=content, headers=headers)
     )
     with configured.scope as isolate:
         if failure.startswith('oversize'):

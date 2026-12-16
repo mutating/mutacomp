@@ -25,6 +25,26 @@ from mutacomp.errors import (
 from mutacomp.models import Status
 
 
+def test_retry_reports_the_first_possible_send(configured, api_stub):
+    """A definitely sent failed attempt keeps bounding every later uncertainty window."""
+    configured.settings.retry_attempts = 2
+    configured.settings.retry_backoff = 0.0
+    attempts = []
+    observed = []
+
+    def check(request):
+        attempts.append(request)
+        if len(attempts) == 1:
+            raise httpx.ReadError('The acknowledgement was lost.', request=request)
+        return httpx.Response(200, json={'valid': True, 'scopes': ['read', 'execute']})
+
+    api_stub.routes['GET', '/v1/auth/check'] = check
+    with closing(api_module.API(configured.settings, 'valid-token')) as api:
+        api.request('GET', 'auth/check', on_possible_send=observed.append)
+    assert len(attempts) == 2
+    assert observed == [observed[0], observed[0], observed[0]]
+
+
 @pytest.mark.parametrize('failure', ['connection', 408, 425, 429, 500, 501, 502, 503, 504])
 def test_command_retry_keeps_one_idempotency_key(failure, configured, api_stub):
     """Prevent transient HTTP failures from aborting commands or replaying them with new keys."""
