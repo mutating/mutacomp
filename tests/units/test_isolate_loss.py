@@ -62,7 +62,7 @@ from mutacomp.errors import (
     _LossEvidence,
 )
 from mutacomp.isolate import MutacompIsolate, _Lease
-from mutacomp.protocol import ISOLATE_LOSS_REASONS, isolate_failure
+from mutacomp.protocol import ISOLATE_LOSS_REASONS, isolate_failure, when
 from tests.units.test_execution import result
 
 LIVE_EXPIRY = '2099-01-01T00:00:00Z'
@@ -8820,6 +8820,37 @@ def test_polling_an_accepted_command_after_a_worker_error(renew_status, first_po
     assert sum(r.url.path.endswith('/commands') for r in api_stub.requests) == 1
 
 
+def test_cancellation_result_polling_uses_the_configured_interval(configured, api_stub):
+    """A cancellation deadline must cap waits without collapsing them to the polling floor."""
+    configured.settings.poll_interval = 0.5
+    configured.settings.cancellation_timeout = 1.0
+    configured.settings.retry_attempts = 1
+    token = SimpleToken()
+    polls = []
+    isolate_id = api_stub.isolate_id
+    command_id = api_stub.command_id
+    path = f'/v1/isolates/{isolate_id}/commands'
+    api_stub.routes['POST', path] = lambda _request: httpx.Response(202, json={
+        'id': command_id, 'isolate_id': isolate_id, 'queued_deadline': LIVE_EXPIRY,
+    })
+
+    def results(_request):
+        polls.append(command_id)
+        token.cancel()
+        return httpx.Response(200, json=[{
+            'id': command_id, 'isolate_id': isolate_id, 'status': 'running', 'cancel_reason': None,
+        }])
+
+    api_stub.routes['POST', '/v1/commands/results'] = results
+    api_stub.routes['POST', '/v1/commands/cancel'] = lambda _request: httpx.Response(202, json=[{
+        'id': command_id, 'isolate_id': isolate_id, 'status': 'cancel_requested',
+    }])
+    with configured.scope as isolate, pytest.raises(CancellationTimeoutError):
+        isolate.run('work', token=token)
+    assert polls
+    assert len(polls) <= 6
+
+
 @pytest.mark.parametrize(('source', 'transport_error'), [
     ('local', None), ('overlapping-user-request', None), ('external-at-acceptance', None), ('external-in-details', None),
     ('unsent', httpx.ConnectTimeout), ('unsent', httpx.ConnectError), ('unsent', httpx.PoolTimeout), ('forbidden', None),
@@ -10290,6 +10321,19 @@ def test_a_delayed_successful_renewal_keeps_a_fresh_lease_live(configured, api_s
         lease = _Lease(api, api_stub.isolate_id, reply, reply.mapping())
         assert lease.renew_at <= local_time[0]
         assert lease.deadline >= local_time[0] + 9.25
+
+
+def test_successful_renewal_supersedes_its_lagging_date_receipt(configured, api_stub):
+    expiry = when('2026-12-08T12:00:20.800Z')
+    headers = {'Date': format_datetime(expiry + timedelta(seconds=1), usegmt=True)}
+    path = f'/v1/isolates/{api_stub.isolate_id}/renew'
+    api_stub.routes['POST', path] = lambda _request: httpx.Response(
+        200, headers=headers, json=isolate_payload(api_stub, expires_at=expiry.isoformat()),
+    )
+    with closing(API(configured.settings, 'valid-token')) as api:
+        observation = api.verify_expiry(api_stub.isolate_id, expiry)
+    assert observation.expiry is None
+    assert observation.renewed is True
 
 
 @pytest.mark.parametrize('have_server_date', [False, True])

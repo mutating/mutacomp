@@ -159,7 +159,7 @@ def test_terminal_results_and_standard_throng_exception_mode(status, configured,
     assert caught.value.result.status == status
 
 
-@pytest.mark.parametrize('mutation', ['null', 'unknown_status', 'wrong_id', 'bad_bool', 'bad_returncode', 'missing_result', 'bad_stdout', 'bad_stderr', 'bad_error'])
+@pytest.mark.parametrize('mutation', ['null', 'unknown_status', 'wrong_id', 'bad_bool', 'bad_returncode', 'failed_true_returncode', 'failed_false_returncode', 'missing_result', 'bad_stdout', 'bad_stderr', 'bad_error'])
 def test_malformed_command_responses_are_not_success(mutation, configured, api_stub):
     """Prevent malformed output/diagnostics or mismatched replies from becoming successful results."""
     def malformed(_request):
@@ -174,6 +174,10 @@ def test_malformed_command_responses_are_not_success(mutation, configured, api_s
             payload[0]['result']['success'] = 'true'
         elif mutation == 'bad_returncode':
             payload[0]['result']['returncode'] = True
+        elif mutation == 'failed_true_returncode':
+            payload[0]['result'].update(success=False, returncode=True)
+        elif mutation == 'failed_false_returncode':
+            payload[0]['result'].update(success=False, returncode=False)
         elif mutation == 'missing_result':
             payload[0]['result'] = None
         elif mutation in ('bad_stdout', 'bad_stderr', 'bad_error'):
