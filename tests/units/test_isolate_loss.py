@@ -726,6 +726,24 @@ def test_result_poll_outlives_a_refused_deadline_cancellation(configured, api_st
     assert any(request.url.path == '/v1/commands/results' for request in api_stub.requests)
 
 
+def test_recorded_lease_failure_is_not_discarded_by_a_refused_deadline_cancellation(configured, api_stub):
+    """A real lease failure must fail closed even when a deadline cancellation was also refused."""
+    api_stub.routes['POST', '/v1/commands/results'] = lambda _request: httpx.Response(200, json=[{
+        'id': api_stub.command_id, 'isolate_id': api_stub.isolate_id, 'status': 'running', 'result': None,
+    }])
+    with configured.scope as isolate:
+        pending = _Pending(api_stub.command_id, SimpleToken())
+        pending.cancel_error = ServerUnavailableError('The cancellation was refused.', 503)
+        pending.cancel_source = 'deadline'
+        isolate._lease.set_pending(pending)
+        isolate._lease.fail(ServerUnavailableError('The lease renewal was refused.', 503), from_worker=True)
+        reply, failure = isolate._poll_outcome(
+            'POST', 'commands/results', payload={'ids': [pending.identifier]}, pending=pending,
+        )
+        assert failure is not None
+        assert reply is not None
+
+
 def test_timeout_cancellation_observation_keeps_the_latest_timestamp():
     pending = _Pending('command', SimpleToken())
     first = _CommandStatus('timed_out', 'timeout', 1.0, None, True, datetime(2026, 12, 8, 12, 0, 0, tzinfo=timezone.utc), True)
