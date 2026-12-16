@@ -58,6 +58,7 @@ from mutacomp.errors import (
     ProtocolError,
     ServerUnavailableError,
     _CommandUncertainty,
+    _IsolateCleanup,
     _LeaseStateUnconfirmedError,
     _LossEvidence,
 )
@@ -13250,6 +13251,39 @@ def test_scope_report_reference_can_outlive_its_registration():
     assert scope.find(error) is report
     del scope, error
     assert replacement.owner() is None
+
+
+def test_traceback_report_requires_owner_identity():
+    scope = isolate_module._ScopeReports()
+    original = VerifyError('The original error owns this report.')
+    report = isolate_module._ScopeFailure((), _CommandUncertainty(unconfirmed=True), ())
+    with pytest.raises(VerifyError) as caught:
+        isolate_module._raise_scope_failure(original, isolate_module._FramedFailure(scope.identity, original, report))
+    replacement = ProtocolError('A replacement inherits only the traceback.')
+    replacement.__traceback__ = caught.value.__traceback__
+    assert isolate_module._find_scope_failure(replacement, replacement.__traceback__, scope) is None
+    assert not scope.blocks_retry()
+
+
+def test_related_cleanup_preserves_following_work():
+    callback = _IsolateCleanup()
+    latest = _IsolateCleanup()
+    current = _IsolateCleanup(previous_cleanup=callback)
+    unrelated = _IsolateCleanup()
+    work = isolate_module._CallbackWork()
+    work.cleanup = callback
+    work.latest_cleanup = latest
+    assert work.related_cleanup(current) is current
+    assert work.related_cleanup(unrelated) is latest
+
+
+def test_contradictory_completed_status_cannot_exclude_execution(configured, api_stub):
+    with configured.scope(state=b'state') as isolate:
+        pending = _Pending(api_stub.command_id, SimpleToken())
+        pending.terminal_status = _CommandStatus('timed_out', 'timeout', 1.0, None, False, None, False)
+        assert isolate._can_exclude_execution(
+            ServerUnavailableError('The result became unavailable.'), pending, 'completed', accepted=True,
+        ) is False
 
 
 def test_import_does_not_keep_the_previous_interactive_result_alive():

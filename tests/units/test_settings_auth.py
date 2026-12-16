@@ -455,9 +455,10 @@ def test_status_distinguishes_connectivity_from_server_readiness(configured, api
     assert status.token_valid is True
 
 
-def test_status_requires_an_explicitly_ready_health_payload(configured, api_stub):
+@pytest.mark.parametrize('health_status', ['draining', 'not_ready', 'ready-soon'])
+def test_status_requires_an_explicitly_ready_health_payload(health_status, configured, api_stub):
     """A reachable health endpoint is ready only for the exact documented status."""
-    api_stub.routes['GET', '/health/ready'] = lambda _request: httpx.Response(200, json={'status': 'draining'})
+    api_stub.routes['GET', '/health/ready'] = lambda _request: httpx.Response(200, json={'status': health_status})
     status = configured.status()
     assert status.server_connected
     assert not status.server_ready
