@@ -2178,14 +2178,24 @@ class MutacompIsolate(AbstractIsolate):
             raise failure
         # An accepted operation can have a terminal result even when its lease worker stops.
         terminal_known = pending is not None and pending.terminal_status is not None
+        # A failed deadline cancellation belongs to completion attribution, not to a poll whose
+        # result read is still working; a failed token cancellation must keep failing the run.
+        cancel_only = (
+            not terminal_known
+            and self._lease.failure is None
+            and isinstance(failure, ServerUnavailableError)
+            and pending is not None
+            and pending.cancel_source == 'deadline'
+        )
         try:
-            return self._api.request(method, path, payload=payload, attempts=attempts if terminal_known else 1), failure
+            reply = self._api.request(method, path, payload=payload, attempts=attempts if terminal_known else 1)
         except APIError as error:
             if not _request_unavailable(error):
                 raise
             failure = _prefer_new_diagnosis(self._lease.loss, failure)
             failure.__cause__ = error
             return failure
+        return reply, None if cancel_only else failure
 
     def _await_command(self, pending: _Pending) -> Tuple[str, Dict[str, object]]:
         command_id = pending.identifier

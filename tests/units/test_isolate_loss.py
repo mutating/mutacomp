@@ -708,6 +708,24 @@ def test_elapsed_command_deadline_clamps_result_polling(configured, api_stub):
     assert all(timeout is not None and timeout > 0 for timeout in pending.changed.timeouts)
 
 
+def test_result_poll_outlives_a_refused_deadline_cancellation(configured, api_stub):
+    """A deadline cancellation refused by the API must not fail a still-working result poll."""
+    api_stub.routes['POST', '/v1/commands/results'] = lambda _request: httpx.Response(200, json=[{
+        'id': api_stub.command_id, 'isolate_id': api_stub.isolate_id, 'status': 'running', 'result': None,
+    }])
+    with configured.scope as isolate:
+        pending = _Pending(api_stub.command_id, SimpleToken())
+        pending.cancel_error = ServerUnavailableError('The cancellation was refused.', 503)
+        pending.cancel_source = 'deadline'
+        isolate._lease.set_pending(pending)
+        reply, failure = isolate._poll_outcome(
+            'POST', 'commands/results', payload={'ids': [pending.identifier]}, pending=pending,
+        )
+        assert failure is None
+        assert reply is not None
+    assert any(request.url.path == '/v1/commands/results' for request in api_stub.requests)
+
+
 def test_timeout_cancellation_observation_keeps_the_latest_timestamp():
     pending = _Pending('command', SimpleToken())
     first = _CommandStatus('timed_out', 'timeout', 1.0, None, True, datetime(2026, 12, 8, 12, 0, 0, tzinfo=timezone.utc), True)
