@@ -3778,9 +3778,13 @@ def test_terminal_failed_snapshot_can_confirm_loss_with_a_fresh_isolate_state(du
     configured.settings.renew_interval = 0.02
     path = f'/v1/isolates/{api_stub.isolate_id}'
     snapshot_started = threading.Event()
+    snapshot_polled = threading.Event()
 
     def renew(_request):
         if snapshot_started.is_set():
+            if not during_worker_failure:
+                # The failed snapshot must be observed before this renewal can confirm the loss.
+                assert snapshot_polled.wait(2)
             if during_worker_failure:
                 return httpx.Response(503)
             return httpx.Response(409, json={'detail': 'Isolate is no longer renewable'})
@@ -3800,9 +3804,13 @@ def test_terminal_failed_snapshot_can_confirm_loss_with_a_fresh_isolate_state(du
     api_stub.routes['POST', '/v1/isolates'] = lambda _request: httpx.Response(202, json=isolate_payload(api_stub, expires_at=SUBSECOND_EXPIRY))
     api_stub.routes['POST', f'{path}/renew'] = renew
     api_stub.routes['POST', f'{path}/snapshots'] = submit
-    api_stub.routes['GET', f'/v1/operations/{api_stub.operation_id}'] = lambda _request: httpx.Response(200, json={
-        'id': api_stub.operation_id, 'isolate_id': api_stub.isolate_id, 'kind': 'snapshot', 'status': 'failed', 'error': 'snapshot_failed',
-    })
+    def operation(_request):
+        snapshot_polled.set()
+        return httpx.Response(200, json={
+            'id': api_stub.operation_id, 'isolate_id': api_stub.isolate_id, 'kind': 'snapshot', 'status': 'failed', 'error': 'snapshot_failed',
+        })
+
+    api_stub.routes['GET', f'/v1/operations/{api_stub.operation_id}'] = operation
     api_stub.routes['GET', path] = inspect
     api_stub.routes['DELETE', path] = lambda _request: httpx.Response(202, json=isolate_payload(api_stub, 'destroying', expires_at=SUBSECOND_EXPIRY))
     expected = IsolateLostError if during_worker_failure else IsolateLeaseExpiredError

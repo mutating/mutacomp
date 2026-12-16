@@ -34,7 +34,6 @@ from mutacomp.errors import ServerUnavailableError
 from mutacomp.settings import Settings
 
 DEAD_ADDRESS = '::1'
-DEAD_LOOPBACK_ADDRESS = '127.0.0.2'
 ALIVE_ADDRESS = '127.0.0.1'
 TEST_HOST = 'api.mutacomp.test'
 AUTH_RESPONSE = b'{"valid":true,"scopes":["read","execute"]}'
@@ -475,9 +474,16 @@ def test_api_uses_the_module_default_cache(tmp_path, dns, auth_server, monkeypat
     assert AddressCache(path).preferred(TEST_HOST) == ALIVE_ADDRESS
 
 
-def test_dns_failover_uses_the_next_address_and_remembers_it(tmp_path, dns, auth_server):
+def test_dns_failover_uses_the_next_address_and_remembers_it(tmp_path, auth_server):
     cache = AddressCache(tmp_path / 'addresses.json')
-    check(auth_server.port, dns([DEAD_LOOPBACK_ADDRESS, ALIVE_ADDRESS]).resolve, cache)
+    with closing(socket.socket()) as closed:
+        closed.bind((ALIVE_ADDRESS, 0))
+        dead_port = closed.getsockname()[1]
+        resolver = lambda _host, _port: [
+            (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, TEST_HOST, (ALIVE_ADDRESS, dead_port)),
+            (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, TEST_HOST, (ALIVE_ADDRESS, auth_server.port)),
+        ]
+        check(auth_server.port, resolver, cache)
     assert cache.preferred(TEST_HOST) == ALIVE_ADDRESS
     assert AddressCache(tmp_path / 'addresses.json').preferred(TEST_HOST) == ALIVE_ADDRESS
 
@@ -500,9 +506,16 @@ def test_exhausted_host_reset_preserves_other_failed_addresses(tmp_path):
     assert transport._failed == {(other, address_key(other_record))}
 
 
-def test_dns_failover_uses_an_available_first_address(tmp_path, dns, auth_server):
+def test_dns_failover_uses_an_available_first_address(tmp_path, auth_server):
     cache = AddressCache(tmp_path / 'addresses.json')
-    check(auth_server.port, dns([ALIVE_ADDRESS, DEAD_LOOPBACK_ADDRESS]).resolve, cache)
+    with closing(socket.socket()) as closed:
+        closed.bind((ALIVE_ADDRESS, 0))
+        dead_port = closed.getsockname()[1]
+        resolver = lambda _host, _port: [
+            (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, TEST_HOST, (ALIVE_ADDRESS, auth_server.port)),
+            (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, TEST_HOST, (ALIVE_ADDRESS, dead_port)),
+        ]
+        check(auth_server.port, resolver, cache)
     assert cache.preferred(TEST_HOST) == ALIVE_ADDRESS
 
 
