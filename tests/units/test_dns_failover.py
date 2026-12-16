@@ -474,6 +474,24 @@ def test_api_uses_the_module_default_cache(tmp_path, dns, auth_server, monkeypat
     assert AddressCache(path).preferred(TEST_HOST) == ALIVE_ADDRESS
 
 
+def test_pooled_connections_carry_no_keepalive_expiry(tmp_path, auth_server):
+    """A client idle timeout would arm httpcore's racy expiry deadline (encode/httpcore#1027)."""
+    cache = AddressCache(tmp_path / 'addresses.json')
+    resolver = lambda _host, _port: records(auth_server.port)
+    with closing(API(settings(auth_server.port), 'valid-token', resolver=resolver, cache=cache)) as api:
+        api.check()
+        api.check()
+        transport = api._client._transport
+        assert isinstance(transport, AddressTransport)
+        assert transport._transports
+        for inner in transport._transports.values():
+            pool = inner._pool
+            assert pool._keepalive_expiry is None
+            for connection in pool.connections:
+                target = getattr(connection, '_connection', connection)
+                assert target._expire_at is None
+
+
 def test_dns_failover_uses_the_next_address_and_remembers_it(tmp_path, auth_server):
     cache = AddressCache(tmp_path / 'addresses.json')
     with closing(socket.socket()) as closed:

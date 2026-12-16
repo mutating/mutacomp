@@ -520,7 +520,13 @@ class AddressTransport(httpx.BaseTransport):
         return records
 
     def _create_transport(self, record: AddressInfo) -> httpx.HTTPTransport:
-        transport = httpx.HTTPTransport(trust_env=False)
+        # httpcore 1.0.x races two unlocked reads of its keep-alive expiry deadline
+        # against a concurrent request start; a free-threaded interpreter can observe
+        # the deadline being cleared between the reads (encode/httpcore discussion
+        # 1027). Leaving the idle timeout unset keeps the deadline unset, so the
+        # expiry check short-circuits; the pool's server-disconnect detection still
+        # retires connections the server closes.
+        transport = httpx.HTTPTransport(trust_env=False, limits=httpx.Limits(keepalive_expiry=None))
         transport._pool._network_backend = AddressBackend(record)
         return transport
 
