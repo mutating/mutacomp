@@ -61,7 +61,13 @@ from mutacomp.errors import (
     _LeaseStateUnconfirmedError,
     _LossEvidence,
 )
-from mutacomp.isolate import MutacompIsolate, _CommandStatus, _Lease
+from mutacomp.isolate import (
+    MutacompIsolate,
+    _addressed_status,
+    _CommandStatus,
+    _Lease,
+    _Pending,
+)
 from mutacomp.protocol import ISOLATE_LOSS_REASONS, isolate_failure, when
 from tests.units.test_execution import result
 
@@ -456,6 +462,108 @@ def test_lease_expiry_confirmation_includes_the_exact_boundary():
     expiry._lease_expires_at = moment
     assert expiry._confirms_expired_by(moment) is True
     assert expiry._confirms_expired_by(None) is False
+
+
+def test_contradicting_terminal_result_fails_the_lease(configured, api_stub):
+    path = f'/v1/isolates/{api_stub.isolate_id}'
+    api_stub.routes['POST', f'{path}/commands'] = lambda _request: httpx.Response(202, json={
+        'id': api_stub.command_id, 'isolate_id': api_stub.isolate_id,
+        'status': 'cancelled', 'cancel_reason': 'user', 'queued_deadline': LIVE_EXPIRY,
+    })
+    api_stub.routes['POST', '/v1/commands/results'] = lambda _request: result(api_stub)
+    with configured.scope(state=b'state') as isolate:
+        with pytest.raises(ProtocolError, match='contradicts'):
+            isolate.run('work')
+        assert isolate._lease.stop.is_set()
+        failure = isolate._lease.failure
+        assert type(failure) is ProtocolError
+        assert str(failure) == 'The result contradicts the confirmed terminal command status.'
+
+
+def test_timeout_before_dispatch_requires_explicit_non_dispatch_evidence(configured, api_stub):
+    with configured.scope(state=b'state') as isolate:
+        lease = isolate._lease
+        sent = perf_counter()
+        reply = Reply(b'{}', {}, sent, sent, sent, sent)
+        payload = {
+            'id': api_stub.command_id, 'isolate_id': api_stub.isolate_id, 'status': 'timed_out',
+            'cancel_reason': 'timeout', 'cancel_requested_at': None, 'timeout_seconds': 1,
+            'finished_at': '2026-12-08T12:00:21.000Z',
+        }
+        unknown = _addressed_status(payload, reply, None)
+        assert unknown.dispatched is None
+        pending = _Pending(api_stub.command_id, SimpleToken())
+        pending.terminal_status = unknown
+        assert lease.timed_out_before_dispatch(pending) is False
+        explicit = _addressed_status({**payload, 'dispatched_at': None, 'started_at': None}, reply, None)
+        assert explicit.dispatched is False
+        pending.terminal_status = explicit
+        assert lease.timed_out_before_dispatch(pending) is True
+
+
+def test_command_status_merge_preserves_unknown_cancellation_reporting(configured, api_stub):
+    command_id = api_stub.command_id
+    api_stub.routes['POST', '/v1/commands/statuses'] = lambda _request: httpx.Response(200, json=[{
+        'id': command_id, 'isolate_id': api_stub.isolate_id, 'status': 'timed_out', 'cancel_reason': 'timeout',
+        'started_at': '2026-12-08T12:00:20.000Z', 'finished_at': '2026-12-08T12:00:21.000Z',
+    }])
+    api_stub.routes['GET', f'/v1/commands/{command_id}'] = lambda _request: httpx.Response(200, json={
+        'id': command_id, 'isolate_id': api_stub.isolate_id, 'status': 'completed',
+    })
+    with configured.scope(state=b'state') as isolate:
+        merged = isolate._lease.command_status(command_id)
+    assert merged is not None
+    assert merged.cancellation_reported is None
+
+
+def test_inferred_expiry_survives_a_live_observation_before_cleanup(configured, api_stub):
+    expiry = when('2026-12-08T12:01:00Z')
+    with configured.scope(state=b'state') as isolate:
+        lease = isolate._lease
+        lease.expires_at = expiry
+        recorded = IsolateLeaseExpiredError('The worker noticed the local deadline.')
+        recorded._evidence = _LossEvidence.LEASE_DEADLINE
+        recorded._lease_expires_at = expiry
+        lease._error = recorded
+        sent = perf_counter()
+        reply = Reply(b'{}', {'date': SERVER_DATE}, sent, sent, sent, sent)
+        observation = isolate_observation(reply, {
+            'id': api_stub.isolate_id, 'computer_id': api_stub.computer_id,
+            'status': 'ready', 'expires_at': expiry.isoformat().replace('+00:00', 'Z'),
+        })
+        lease._retain_lease_observation(observation)
+        failure = lease.failure
+    assert type(failure) is IsolateLeaseExpiredError
+    assert failure._evidence == _LossEvidence.LEASE_DEADLINE
+
+
+def test_dated_observation_does_not_reschedule_from_a_cached_clock(configured, api_stub, monkeypatch):
+    scheduled = []
+    sent = perf_counter()
+    with configured.scope(state=b'state') as isolate:
+        lease = isolate._lease
+        monkeypatch.setattr(lease, '_schedule_renewal', lambda reply, payload: scheduled.append((reply, payload)))
+        clock_reply = Reply(b'{}', {'date': 'Tue, 08 Dec 2026 12:00:00 GMT'}, sent, sent, sent, sent)
+        lease.server_clock = clock_reply.server_clock()
+        lease.expires_at = when('2026-12-08T12:00:00Z')
+        reply = Reply(b'{}', {'date': 'Tue, 08 Dec 2026 12:01:00 GMT'}, sent, sent, sent, sent)
+        observation = isolate_observation(reply, {
+            'id': api_stub.isolate_id, 'computer_id': api_stub.computer_id, 'status': 'ready',
+            'expires_at': '2026-12-08T12:00:30Z',
+        })
+        assert observation.lease_live is False
+        assert observation.renewed is False
+        lease._schedule_observed_renewal(observation)
+    assert scheduled == []
+
+
+def test_timeout_cancellation_observation_keeps_the_latest_timestamp():
+    pending = _Pending('command', SimpleToken())
+    first = _CommandStatus('timed_out', 'timeout', 1.0, None, True, datetime(2026, 12, 8, 12, 0, 0, tzinfo=timezone.utc), True)
+    second = _CommandStatus('timed_out', 'timeout', 2.0, None, True, datetime(2026, 12, 8, 12, 0, 1, tzinfo=timezone.utc), True)
+    pending.observe_cancellation(first)
+    pending.observe_cancellation(second)
+    assert pending.timeout_cancel_requested_at == second.timeout_cancel_requested_at
 
 
 def test_equal_evidence_loss_keeps_the_first_diagnosis(configured):
