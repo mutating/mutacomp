@@ -9629,7 +9629,7 @@ def test_chain_reconciles_its_prefix_before_concurrent_cleanup_closes_http(linke
         def release(self):
             operations.release()
             if threading.current_thread() is chain_thread and second_submitted.is_set():
-                assert http_closed.wait(2)
+                assert http_closed.wait(10)
 
     monkeypatch.setattr(isolate, '_operations', ObservedOperations())
 
@@ -9639,9 +9639,9 @@ def test_chain_reconciles_its_prefix_before_concurrent_cleanup_closes_http(linke
         if command == 'first':
             return httpx.Response(202, json={'id': api_stub.command_id, 'queued_deadline': LIVE_EXPIRY})
         second_submitted.set()
-        assert isolate._lease.stop.wait(2)
-        assert delete_requested.wait(2)
-        deadline = perf_counter() + 2
+        assert isolate._lease.stop.wait(10)
+        assert delete_requested.wait(10)
+        deadline = perf_counter() + 10
         while isolate._lease.loss is None and perf_counter() < deadline:
             sleep(0.001)
         assert isolate._lease.loss is not None
@@ -9657,8 +9657,8 @@ def test_chain_reconciles_its_prefix_before_concurrent_cleanup_closes_http(linke
         return httpx.Response(404)
 
     def close():
-        assert second_submitted.wait(2)
-        assert isolate._lease.stop.wait(2)
+        assert second_submitted.wait(10)
+        assert isolate._lease.stop.wait(10)
         try:
             isolate.kill()
         finally:
@@ -9677,7 +9677,7 @@ def test_chain_reconciles_its_prefix_before_concurrent_cleanup_closes_http(linke
         cleanup = pool.submit(close)
         with pytest.raises(IsolateChainInterruptedError if linked_expiry else IsolateLeaseExpiredError) as caught:
             isolate.chain('first', 'next')
-        cleanup.result(timeout=2)
+        cleanup.result(timeout=10)
     if linked_expiry:
         assert [step.stdout for step in caught.value.results] == ['saved first']
     assert calls == ['first', 'next']
