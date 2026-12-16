@@ -266,6 +266,12 @@ def test_cli_help_survives_a_broken_stdout(monkeypatch):
     assert caught.value.code == 0
 
 
+def test_cli_formatter_disables_color_probing():
+    formatter = cli_module._Formatter('mutacomp')
+    formatter._set_color(True, file=sys.stdout)
+    assert formatter._prog == 'mutacomp'
+
+
 def test_cli_parser_construction_survives_a_closed_stdout_file(monkeypatch):
     class Closed:
         def write(self, _text):

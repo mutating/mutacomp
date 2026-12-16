@@ -1,23 +1,28 @@
 """The mutacomp executable delegates initialization and diagnostics to its manager."""
 
 import argparse
-import io
 import sys
-from typing import NoReturn, Optional, Sequence, cast
+from typing import Callable, NoReturn, Optional, Sequence, cast
 
 from mutacomp.errors import AuthenticationCancelledError, MutacompError
 from mutacomp.manager import MutacompManager
 from mutacomp.streams import write
 
 
+class _Formatter(argparse.HelpFormatter):
+    """Argparse color probing can inspect a closed stdout before CLI stream handling."""
+
+    def _set_color(self, *_args: object, **_kwargs: object) -> None:
+        setter = cast(
+            Optional[Callable[[object, object], None]],
+            getattr(argparse.HelpFormatter, '_set_color', None),
+        ) or (lambda _self, _color: None)
+        setter(self, False)
+
+
 class _Parser(argparse.ArgumentParser):
-    def _get_formatter(self) -> argparse.HelpFormatter:
-        stdout = sys.stdout
-        sys.stdout = io.StringIO()
-        try:
-            return super()._get_formatter()
-        finally:
-            sys.stdout = stdout
+    def _get_formatter(self, *_args: object, **_kwargs: object) -> argparse.HelpFormatter:
+        return _Formatter(prog=self.prog)
 
     def _print_message(self, message: Optional[str], file: object = None) -> None:
         if message:
