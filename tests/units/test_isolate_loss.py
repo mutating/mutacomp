@@ -537,6 +537,89 @@ def test_inferred_expiry_survives_a_live_observation_before_cleanup(configured, 
     assert failure._evidence == _LossEvidence.LEASE_DEADLINE
 
 
+def test_confirmed_expiry_survives_a_different_live_observation(configured, api_stub):
+    expiry = when('2026-12-08T12:01:00Z')
+    with configured.scope(state=b'state') as isolate:
+        lease = isolate._lease
+        lease.expires_at = when('2026-12-08T12:00:00Z')
+        recorded = IsolateLeaseExpiredError('The API confirmed this lease expiry.')
+        recorded._lease_expires_at = lease.expires_at
+        lease._error = recorded
+        sent = perf_counter()
+        reply = Reply(b'{}', {'date': SERVER_DATE}, sent, sent, sent, sent)
+        observation = isolate_observation(reply, {
+            'id': api_stub.isolate_id, 'computer_id': api_stub.computer_id,
+            'status': 'ready', 'expires_at': expiry.isoformat().replace('+00:00', 'Z'),
+        })
+        lease._retain_lease_observation(observation)
+        failure = lease.failure
+    assert type(failure) is IsolateLeaseExpiredError
+    assert failure._evidence == _LossEvidence.CONFIRMED_LEASE_EXPIRY
+
+
+def test_after_expiry_observation_with_a_different_lease_is_unconfirmed(configured, api_stub):
+    previous = when('2026-12-08T12:00:00Z')
+    observed = when('2026-12-08T12:01:00Z')
+    with configured.scope(state=b'state') as isolate:
+        lease = isolate._lease
+        lease.expires_at = observed
+        lease._lease_received_at = perf_counter() + 1000
+        recorded = IsolateLeaseExpiredError('The worker noticed the local deadline.')
+        recorded._evidence = _LossEvidence.LEASE_DEADLINE
+        recorded._lease_expires_at = previous
+        lease._error = recorded
+        sent = perf_counter()
+        reply = Reply(b'{}', {'date': 'Tue, 08 Dec 2026 12:02:00 GMT'}, sent, sent, sent, sent)
+        observation = isolate_observation(reply, {
+            'id': api_stub.isolate_id, 'computer_id': api_stub.computer_id,
+            'status': 'ready', 'expires_at': observed.isoformat().replace('+00:00', 'Z'),
+        })
+        lease._retain_lease_observation(observation, after_expiry=True)
+        failure = lease.failure
+    assert type(failure) is _LeaseStateUnconfirmedError
+
+
+def test_inflight_status_reason_is_not_cancellation_evidence():
+    sent = perf_counter()
+    reply = Reply(b'{}', {}, sent, sent, sent, sent)
+    status = _addressed_status({
+        'id': '00000000-0000-0000-0000-000000000001',
+        'isolate_id': '00000000-0000-0000-0000-000000000002',
+        'status': 'running', 'cancel_reason': 'user',
+    }, reply, None)
+    assert status is not None
+    assert status.cancellation_reported is False
+    assert status.user_cancelled_at is None
+
+
+def test_zero_command_timeout_keeps_cancellation_reporting_uncertain():
+    sent = perf_counter()
+    reply = Reply(b'{}', {}, sent, sent, sent, sent)
+    status = _addressed_status({
+        'id': '00000000-0000-0000-0000-000000000001',
+        'isolate_id': '00000000-0000-0000-0000-000000000002',
+        'status': 'timed_out', 'cancel_reason': 'timeout',
+        'cancel_requested_at': '2026-12-08T12:00:20.000Z', 'timeout_seconds': 0,
+        'started_at': '2026-12-08T12:00:19.000Z',
+    }, reply, None)
+    assert status is not None
+    assert status.cancellation_reported is None
+    assert status.timeout_cancel_requested_at == when('2026-12-08T12:00:20.000Z')
+
+
+def test_finished_before_inferred_expiry_is_strict(configured):
+    moment = when('2026-12-08T12:00:20.000Z')
+    with configured.scope(state=b'state') as isolate:
+        lease = isolate._lease
+        recorded = IsolateLeaseExpiredError('The worker noticed the local deadline.')
+        recorded._evidence = _LossEvidence.LEASE_DEADLINE
+        recorded._lease_expires_at = moment
+        lease._error = recorded
+        assert lease.finished_before_inferred_expiry('2026-12-08T12:00:19.999Z') is True
+        assert lease.finished_before_inferred_expiry(moment.isoformat()) is False
+        assert lease.finished_before_inferred_expiry('2026-12-08T12:00:20.001Z') is False
+
+
 def test_dated_observation_does_not_reschedule_from_a_cached_clock(configured, api_stub, monkeypatch):
     scheduled = []
     sent = perf_counter()
