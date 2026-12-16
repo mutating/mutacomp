@@ -10,6 +10,7 @@ import httpx
 import keyring
 import pytest
 from skelet import Storage
+from throng import throng
 from throng.errors import ThrongError
 
 import mutacomp.auth
@@ -123,6 +124,15 @@ def test_settings_repr_and_errors_hide_sensitive_fields():
     with pytest.raises(ValueError, match='env') as caught:
         settings.env = {'SECRET': 'top-secret', 'A': 1}
     assert 'top-secret' not in str(caught.value)
+
+
+def test_mutacomp_plugin_is_registered_uniquely():
+    """A duplicate mutacomp registration must remain rejected by the plugin contract."""
+    import mutacomp.plugin  # noqa: F401,PLC0415 - installing the module registers its slot plugin.
+
+    registered = throng.plugins.plugins_by_requested_names['mutacomp']
+    assert len(registered) == 1
+    assert registered[0].unique is True
 
 
 def test_manager_construction_and_read_do_not_resolve_credentials(clean_environment, tmp_path, api_stub):
@@ -439,6 +449,15 @@ def test_status_distinguishes_invalid_credentials_from_unknown_validity(code, va
 def test_status_distinguishes_connectivity_from_server_readiness(configured, api_stub):
     """A 503 health response proves a connection but not server readiness."""
     api_stub.routes['GET', '/health/ready'] = lambda _request: httpx.Response(503)
+    status = configured.status()
+    assert status.server_connected
+    assert not status.server_ready
+    assert status.token_valid is True
+
+
+def test_status_requires_an_explicitly_ready_health_payload(configured, api_stub):
+    """A reachable health endpoint is ready only for the exact documented status."""
+    api_stub.routes['GET', '/health/ready'] = lambda _request: httpx.Response(200, json={'status': 'draining'})
     status = configured.status()
     assert status.server_connected
     assert not status.server_ready

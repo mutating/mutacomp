@@ -143,6 +143,13 @@ def test_symlink_component_lookup_is_case_insensitive_and_best_effort(tmp_path, 
     assert _actual_name(tmp_path, 'TARGET.TXT') == tmp_path / 'TARGET.TXT'
 
 
+def test_ambiguous_symlink_component_case_is_not_guessed(tmp_path, monkeypatch):
+    monkeypatch.setattr(os, 'scandir', lambda _path: iter([
+        SimpleNamespace(name='Target.txt'), SimpleNamespace(name='target.txt'),
+    ]))
+    assert _actual_name(tmp_path, 'TARGET.TXT') == tmp_path / 'TARGET.TXT'
+
+
 def test_symlink_component_names_use_normalized_unicode(tmp_path):
     """A normalization-variant internal link must get a portable archive linkname."""
     root = tmp_path / 'Root'

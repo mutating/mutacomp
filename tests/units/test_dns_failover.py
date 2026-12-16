@@ -482,6 +482,24 @@ def test_dns_failover_uses_the_next_address_and_remembers_it(tmp_path, dns, auth
     assert AddressCache(tmp_path / 'addresses.json').preferred(TEST_HOST) == ALIVE_ADDRESS
 
 
+def test_exhausted_host_reset_preserves_other_failed_addresses(tmp_path):
+    other = 'other.example'
+    other_record = (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, other, ('192.0.2.9', 80))
+
+    def resolve(host, port):
+        return [
+            (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, host, ('192.0.2.1', port)),
+            (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, host, ('192.0.2.2', port)),
+        ]
+
+    transport = AddressTransport(AddressCache(tmp_path / 'addresses.json'), resolve)
+    for record in resolve(TEST_HOST, 80):
+        transport._failed.add((TEST_HOST, address_key(record)))
+    transport._failed.add((other, address_key(other_record)))
+    assert [record[4][0] for record in transport._ordered(TEST_HOST, 80)] == ['192.0.2.1', '192.0.2.2']
+    assert transport._failed == {(other, address_key(other_record))}
+
+
 def test_dns_failover_uses_an_available_first_address(tmp_path, dns, auth_server):
     cache = AddressCache(tmp_path / 'addresses.json')
     check(auth_server.port, dns([ALIVE_ADDRESS, DEAD_LOOPBACK_ADDRESS]).resolve, cache)

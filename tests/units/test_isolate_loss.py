@@ -590,6 +590,43 @@ def test_inflight_status_reason_is_not_cancellation_evidence():
     assert status is not None
     assert status.cancellation_reported is False
     assert status.user_cancelled_at is None
+    requested = _addressed_status({
+        'id': '00000000-0000-0000-0000-000000000001',
+        'isolate_id': '00000000-0000-0000-0000-000000000002',
+        'status': 'cancel_requested', 'cancel_reason': 'timeout',
+    }, reply, None)
+    assert requested is not None
+    assert requested.cancellation_reported is False
+    assert requested.user_cancelled_at is None
+
+
+def test_isolate_deleted_cancellation_is_not_attributed_to_the_token(configured, api_stub):
+    token = SimpleToken()
+    cancel_submitted = threading.Event()
+
+    def cancel(_request):
+        cancel_submitted.set()
+        return httpx.Response(202, json=[{
+            'id': api_stub.command_id, 'isolate_id': api_stub.isolate_id, 'status': 'cancel_requested',
+        }])
+
+    def poll(_request):
+        token.cancel()
+        assert cancel_submitted.wait(2)
+        return result(api_stub, 'cancelled', returncode=None, error='isolate_deleted')
+
+    api_stub.routes['POST', '/v1/commands/cancel'] = cancel
+    api_stub.routes['POST', '/v1/commands/results'] = poll
+    api_stub.routes['POST', '/v1/commands/statuses'] = lambda _request: httpx.Response(200, json=[{
+        'id': api_stub.command_id, 'isolate_id': api_stub.isolate_id,
+        'status': 'cancelled', 'cancel_reason': 'isolate_deleted',
+    }])
+    with configured.scope as isolate:
+        isolate._lease._delete_started_at = 0.0
+        isolate._lease._delete_done.set()
+        output = isolate.run('work', token=token)
+    assert output.status == 'cancelled'
+    assert not output.killed_by_token
 
 
 def test_zero_command_timeout_keeps_cancellation_reporting_uncertain():
