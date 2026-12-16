@@ -678,6 +678,36 @@ def test_dated_observation_does_not_reschedule_from_a_cached_clock(configured, a
     assert scheduled == []
 
 
+def test_elapsed_command_deadline_clamps_result_polling(configured, api_stub):
+    class RecordingWait:
+        def __init__(self):
+            self.event = threading.Event()
+            self.timeouts = []
+
+        def wait(self, timeout=None):
+            self.timeouts.append(timeout)
+            return self.event.wait(timeout)
+
+    polls = []
+
+    def results(_request):
+        polls.append(api_stub.command_id)
+        if len(polls) == 1:
+            return httpx.Response(200, json=[{
+                'id': api_stub.command_id, 'isolate_id': api_stub.isolate_id, 'status': 'running', 'result': None,
+            }])
+        return result(api_stub)
+
+    api_stub.routes['POST', '/v1/commands/results'] = results
+    with configured.scope as isolate:
+        pending = _Pending(api_stub.command_id, SimpleToken())
+        pending.deadline = perf_counter() - 1
+        pending.changed = RecordingWait()
+        assert isolate._await_command(pending)[0] == 'completed'
+    assert pending.changed.timeouts
+    assert all(timeout is not None and timeout > 0 for timeout in pending.changed.timeouts)
+
+
 def test_timeout_cancellation_observation_keeps_the_latest_timestamp():
     pending = _Pending('command', SimpleToken())
     first = _CommandStatus('timed_out', 'timeout', 1.0, None, True, datetime(2026, 12, 8, 12, 0, 0, tzinfo=timezone.utc), True)
