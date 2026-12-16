@@ -1,6 +1,7 @@
 """The mutacomp executable delegates initialization and diagnostics to its manager."""
 
 import argparse
+import io
 import sys
 from typing import NoReturn, Optional, Sequence, cast
 
@@ -10,6 +11,14 @@ from mutacomp.streams import write
 
 
 class _Parser(argparse.ArgumentParser):
+    def _get_formatter(self) -> argparse.HelpFormatter:
+        stdout = sys.stdout
+        sys.stdout = io.StringIO()
+        try:
+            return super()._get_formatter()
+        finally:
+            sys.stdout = stdout
+
     def _print_message(self, message: Optional[str], file: object = None) -> None:
         if message:
             stream = file if file is not None else (sys.stdout if sys.stdout is not None else sys.stderr)

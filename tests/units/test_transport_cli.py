@@ -266,6 +266,29 @@ def test_cli_help_survives_a_broken_stdout(monkeypatch):
     assert caught.value.code == 0
 
 
+def test_cli_parser_construction_survives_a_closed_stdout_file(monkeypatch):
+    class Closed:
+        def write(self, _text):
+            raise ValueError('I/O operation on closed file')
+
+        def fileno(self):
+            raise ValueError('I/O operation on closed file')
+
+        def isatty(self):
+            return False
+
+    errors = []
+    monkeypatch.setattr(sys, 'stdout', Closed())
+    monkeypatch.setattr(sys, 'stderr', SimpleNamespace(write=errors.append, flush=lambda: None))
+    with pytest.raises(SystemExit) as caught:
+        main(['--help'])
+    assert caught.value.code == 0
+    with pytest.raises(SystemExit) as caught:
+        main(['unknown'])
+    assert caught.value.code == 2
+    assert any('mutacomp: error:' in line for line in errors)
+
+
 @pytest.mark.parametrize(('command', 'method'), [('init', 'init'), ('status', 'status')])
 def test_cli_keyboard_interrupt_is_concise(command, method, monkeypatch, capsys):
     def interrupt(_self):
