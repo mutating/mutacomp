@@ -458,6 +458,20 @@ def test_lease_expiry_confirmation_includes_the_exact_boundary():
     assert expiry._confirms_expired_by(None) is False
 
 
+def test_equal_evidence_loss_keeps_the_first_diagnosis(configured):
+    first = IsolateLeaseExpiredError('The first lease expiry was confirmed.')
+    first._lease_expires_at = datetime(2026, 12, 8, 12, 0, 0, tzinfo=timezone.utc)
+    second = IsolateLeaseExpiredError('A later same-evidence observation arrived.')
+    second._lease_expires_at = datetime(2026, 12, 8, 13, 0, 0, tzinfo=timezone.utc)
+    with configured.scope(state=b'state') as isolate:
+        isolate._lease.fail(first)
+        isolate._lease.fail(second)
+        failure = isolate._lease.failure
+    assert type(failure) is IsolateLeaseExpiredError
+    assert str(failure) == str(first)
+    assert failure._lease_expires_at == first._lease_expires_at
+
+
 def test_simple_token_polling_does_not_open_a_callback_marker(configured, api_stub, monkeypatch):
     pending = isolate_module._Pending(api_stub.command_id, SimpleToken())
     observed = []
