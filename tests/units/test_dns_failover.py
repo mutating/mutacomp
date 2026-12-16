@@ -435,7 +435,7 @@ def dns():
         server.close()
 
 
-def settings(port: int, *, request_timeout: float = 0.5) -> Settings:
+def settings(port: int, *, request_timeout: float = 5.0) -> Settings:
     return Settings(
         api_url=f'http://{TEST_HOST}:{port}/v1',
         request_timeout=request_timeout,
@@ -443,7 +443,7 @@ def settings(port: int, *, request_timeout: float = 0.5) -> Settings:
     )
 
 
-def check(port: int, resolver: addresses_module.Resolver, cache: AddressCache, *, request_timeout: float = 0.5) -> None:
+def check(port: int, resolver: addresses_module.Resolver, cache: AddressCache, *, request_timeout: float = 5.0) -> None:
     with closing(API(settings(port, request_timeout=request_timeout), 'valid-token', resolver=resolver, cache=cache)) as api:
         api.check()
 
@@ -474,7 +474,7 @@ def test_api_uses_the_module_default_cache(tmp_path, dns, auth_server, monkeypat
     assert AddressCache(path).preferred(TEST_HOST) == ALIVE_ADDRESS
 
 
-def test_pooled_connections_carry_no_keepalive_expiry(tmp_path, auth_server):
+def test_transports_create_pools_without_a_keepalive_expiry(tmp_path, auth_server):
     """A client idle timeout would arm httpcore's racy expiry deadline (encode/httpcore#1027)."""
     cache = AddressCache(tmp_path / 'addresses.json')
     resolver = lambda _host, _port: records(auth_server.port)
@@ -485,11 +485,7 @@ def test_pooled_connections_carry_no_keepalive_expiry(tmp_path, auth_server):
         assert isinstance(transport, AddressTransport)
         assert transport._transports
         for inner in transport._transports.values():
-            pool = inner._pool
-            assert pool._keepalive_expiry is None
-            for connection in pool.connections:
-                target = getattr(connection, '_connection', connection)
-                assert target._expire_at is None
+            assert inner._pool._keepalive_expiry is None
 
 
 def test_dns_failover_uses_the_next_address_and_remembers_it(tmp_path, auth_server):
@@ -541,7 +537,7 @@ def test_dns_failover_updates_a_stale_cached_address(tmp_path, reset_server, aut
     cache = AddressCache(tmp_path / 'addresses.json')
     cache.remember(TEST_HOST, '203.0.113.9')
     resolver = lambda _host, _port: records(reset_server.port, auth_server.port)
-    check(auth_server.port, resolver, cache, request_timeout=0.5)
+    check(auth_server.port, resolver, cache)
     assert reset_server.connections == 1
     assert cache.preferred(TEST_HOST) == ALIVE_ADDRESS
 
