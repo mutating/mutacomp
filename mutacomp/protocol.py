@@ -74,6 +74,7 @@ def identifier(value: object) -> str:
 
 
 _FRACTION = re.compile(r'\.(\d+)(?=[+-]\d{2}:\d{2}$)')
+_COLON_LESS_OFFSET = re.compile(r'([+-]\d{2})(\d{2})$')
 
 
 def when(value: object) -> datetime:
@@ -81,6 +82,9 @@ def when(value: object) -> datetime:
         normalized = text(value)
         if normalized.endswith(('Z', 'z')):
             normalized = normalized[:-1] + '+00:00'
+        offset = _COLON_LESS_OFFSET.search(normalized)
+        if offset is not None:
+            normalized = normalized[:offset.start(1)] + offset.group(1) + ':' + offset.group(2)
         match = _FRACTION.search(normalized)
         if match is not None:
             digits = cast(str, match.group(1))
