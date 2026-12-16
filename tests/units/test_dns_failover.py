@@ -1214,7 +1214,7 @@ def test_address_cache_serializes_concurrent_processes(tmp_path):
     ready = [tmp_path / 'ready-one', tmp_path / 'ready-two']
     contended = [tmp_path / 'contended-one', tmp_path / 'contended-two']
     code = (
-        "import sys, time\n"
+        "import json, sys, time\n"
         "from pathlib import Path\n"
         "from mutacomp.addresses import AddressCache\n"
         "original_save = AddressCache._save\n"
@@ -1230,7 +1230,19 @@ def test_address_cache_serializes_concurrent_processes(tmp_path):
         "AddressCache._remove_stale_lock = contended\n"
         "Path(sys.argv[6]).write_text('started')\n"
         "while not Path(sys.argv[2]).exists(): time.sleep(0.01)\n"
-        "AddressCache(Path(sys.argv[1])).remember(sys.argv[7], sys.argv[8])\n"
+        "cache = AddressCache(Path(sys.argv[1]))\n"
+        "deadline = time.monotonic() + 20\n"
+        "while True:\n"
+        "    cache.remember(sys.argv[7], sys.argv[8])\n"
+        "    try:\n"
+        "        stored = json.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))\n"
+        "    except (OSError, ValueError):\n"
+        "        stored = None\n"
+        "    if isinstance(stored, dict) and stored.get(sys.argv[7]) == sys.argv[8]:\n"
+        "        break\n"
+        "    if time.monotonic() >= deadline:\n"
+        "        raise SystemExit(1)\n"
+        "    time.sleep(0.01)\n"
     )
     root = Path(__file__).resolve().parents[2]
     processes = [
