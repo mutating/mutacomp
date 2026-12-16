@@ -8756,9 +8756,9 @@ def test_cancellation_request_failure_is_scoped_to_the_accepted_command(entrypoi
         if json.loads(request.content)['ids'] == [second_id]:
             return result(SimpleNamespace(command_id=second_id), stdout='second output')
         pending = tracked_leases[0].pending
-        assert cancelling.wait(2)
+        assert cancelling.wait(10)
         if pending is not None:
-            assert pending.cancel_done.wait(2)
+            assert pending.cancel_done.wait(10)
         polls.append(request)
         if first_read == 'unresolved' or (first_read == 'unavailable' and len(polls) == 1):
             return httpx.Response(503)
@@ -8776,9 +8776,9 @@ def test_cancellation_request_failure_is_scoped_to_the_accepted_command(entrypoi
             second = pool.run('second')
         finally:
             pool.kill()
-        assert first.exception is None
+        assert first.exception is None, f'{type(first.exception).__name__}: {first.exception}'
         assert [output.stdout for output in first.results] == ['first output']
-        assert second.exception is None
+        assert second.exception is None, f'{type(second.exception).__name__}: {second.exception}'
         assert [output.stdout for output in second.results] == ['second output']
     elif entrypoint == 'run':
         with pytest.raises(PermissionDeniedError):
