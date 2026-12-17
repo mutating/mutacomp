@@ -718,12 +718,17 @@ def test_result_poll_outlives_a_refused_deadline_cancellation(configured, api_st
         pending = _Pending(api_stub.command_id, SimpleToken())
         pending.cancel_error = ServerUnavailableError('The cancellation was refused.', 503)
         pending.cancel_source = 'deadline'
+        pending.changed.set()  # The worker's refusal wake-up; the discard must consume it.
         isolate._lease.set_pending(pending)
         reply, failure = isolate._poll_outcome(
             'POST', 'commands/results', payload={'ids': [pending.identifier]}, pending=pending,
         )
         assert failure is None
         assert reply is not None
+        assert not pending.changed.is_set()
+        started = perf_counter()
+        assert not pending.changed.wait(0.05)
+        assert perf_counter() - started >= 0.04
     assert any(request.url.path == '/v1/commands/results' for request in api_stub.requests)
 
 

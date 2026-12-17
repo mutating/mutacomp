@@ -2195,6 +2195,12 @@ class MutacompIsolate(AbstractIsolate):
             failure = _prefer_new_diagnosis(self._lease.loss, failure)
             failure.__cause__ = error
             return failure
+        if cancel_only and pending is not None:
+            # The refused cancellation woke this poll through the one-way latch. Consume the
+            # stale wake so the caller paces the next poll instead of spinning on it; a lost
+            # wake is harmless because each iteration re-checks state and self-paces.
+            with self._lease.lock:
+                pending.changed.clear()
         return reply, None if cancel_only else failure
 
     def _await_command(self, pending: _Pending) -> Tuple[str, Dict[str, object]]:
