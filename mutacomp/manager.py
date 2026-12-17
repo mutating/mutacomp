@@ -172,6 +172,9 @@ class _MutacompScope(ContextIsolateManager):
         if self.isolate is None:
             return super().__exit__(exc_type, exc_value, traceback)
         isolate = cast(MutacompIsolate, self.isolate)
+        if not isolate._owns_process():
+            isolate.kill()
+            return None
         work = isolate._callback_work
         scope = isolate._scope_reports
         selected = None
@@ -398,7 +401,7 @@ class MutacompManager(AbstractManager):
 
     def status(self) -> Status:
         connected, ready = False, False
-        available = False
+        available: Optional[bool] = False
         valid: Optional[bool] = None
         source: Optional[str] = None
         error: Optional[str] = None
@@ -435,5 +438,7 @@ class MutacompManager(AbstractManager):
             valid = False
             error = str(failure)
         except KeyringError as failure:
+            available = None
+            source = 'keyring'
             error = str(failure)
         return Status(connected, ready, available, valid, source, error)

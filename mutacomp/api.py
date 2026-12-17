@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 import time
 from contextlib import closing
 from dataclasses import dataclass, replace
@@ -22,6 +23,16 @@ from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
+from mutacomp.addresses import (
+    DEFER_FINISH_EXTENSION,
+    SKIP_BODY_EXTENSION,
+    AddressCache,
+    Resolver,
+    _default_cache,
+    failover_transport,
+    finish_address_response,
+    system_resolver,
+)
 from mutacomp.errors import (
     APIError,
     InvalidTokenError,
@@ -149,11 +160,21 @@ class Reply:
         except ProtocolError:
             return self.headers_at
 
+    def _local_deadline(self, expiry: datetime) -> float:
+        now = time.perf_counter()
+        return now + (expiry - datetime.now(timezone.utc)).total_seconds()
+
     def deadline(self, expiry: datetime) -> float:
         clock = self.server_clock()
         if clock is not None:
             return clock.deadline_bounds(expiry)[0]
-        return self.sent_at + (expiry - datetime.now(timezone.utc)).total_seconds()
+        return self._local_deadline(expiry)
+
+    def watchdog_deadline(self, expiry: datetime) -> float:
+        clock = self.server_clock()
+        if clock is not None:
+            return clock.deadline_bounds(expiry)[1]
+        return self._local_deadline(expiry)
 
 
 @dataclass(frozen=True)
@@ -251,18 +272,28 @@ class _IsolateStateConflictError(APIError):
 
 
 class API:
-    def __init__(self, settings: Settings, credential: str) -> None:
+    def __init__(self, settings: Settings, credential: str, *, resolver: Resolver = system_resolver, cache: Optional[AddressCache] = None) -> None:
         self.settings = settings
         self._credential = credential
         self.base_url = settings.api_url.rstrip('/')
         parsed = urlsplit(self.base_url)
         self.health_url = urlunsplit((parsed.scheme, parsed.netloc, '/health/ready', '', ''))
-        self._client = httpx.Client(timeout=float(settings.request_timeout), follow_redirects=False, trust_env=False)
+        transport = failover_transport(cache if cache is not None else _default_cache, resolver)
+        self._client = httpx.Client(timeout=float(settings.request_timeout), follow_redirects=False, trust_env=False, transport=transport)
+        self._pid = os.getpid()
+
+    def _ensure_process(self) -> None:
+        pid = os.getpid()
+        if pid != self._pid:
+            # A forked child cannot safely reuse the cookie jar lock inherited from the parent.
+            self._client.cookies = httpx.Cookies()
+            self._pid = pid
 
     def close(self) -> None:
         self._client.close()
 
-    def request(self, method: str, path: str, *, payload: Optional[Dict[str, object]] = None, content: Optional[bytes] = None, key: Optional[str] = None, attempts: Optional[int] = None, raw: bool = False, authenticated: bool = True, isolate_conflict_details: Tuple[str, ...] = (), body: Literal['required', 'optional', 'skip'] = 'required', on_possible_send: Optional[Callable[[Optional[float]], None]] = None) -> Reply:  # noqa: PLR0913
+    def request(self, method: str, path: str, *, payload: Optional[Dict[str, object]] = None, content: Optional[bytes] = None, key: Optional[str] = None, attempts: Optional[int] = None, raw: bool = False, authenticated: bool = True, isolate_conflict_details: Tuple[str, ...] = (), body: Literal['required', 'optional', 'skip'] = 'required', on_possible_send: Optional[Callable[[Optional[float]], None]] = None) -> Reply:  # noqa: PLR0913, PLR0915
+        self._ensure_process()
         url = self.base_url + '/' + path if authenticated else self.health_url
         headers = {'Authorization': 'Bearer ' + self._credential} if authenticated else {}
         if key is not None:
@@ -277,6 +308,10 @@ class API:
         while True:
             # HTTPX serializes the body before the request can reach the transport.
             request = self._client.build_request(method, url, headers=headers, json=payload, content=content)
+            extensions = cast(Dict[str, object], request.extensions)
+            extensions[DEFER_FINISH_EXTENSION] = True
+            if body == 'skip':
+                extensions[SKIP_BODY_EXTENSION] = True
             sent_at = time.perf_counter()
             first_possible_send = earlier_send if earlier_send is not None else sent_at
             if on_possible_send is not None:
@@ -286,13 +321,15 @@ class API:
                     headers_at = time.perf_counter()
                     receipt = Reply(b'', dict(response.headers), sent_at, headers_at, headers_at, first_possible_send)
                     self._check_response(response, receipt, key, isolate_conflict_details)
-                    if body != 'skip':
-                        limit = self.settings.max_artifact_bytes if raw else self.settings.max_response_bytes
-                        try:
-                            return self._read_reply(response, receipt, limit, key)
-                        except (httpx.RequestError, ProtocolError, ServerUnavailableError):
-                            if body == 'required':
-                                raise
+                    if body == 'skip':
+                        finish_address_response(response, True)
+                        return receipt
+                    limit = self.settings.max_artifact_bytes if raw else self.settings.max_response_bytes
+                    try:
+                        return self._read_reply(response, receipt, limit, key)
+                    except (httpx.RequestError, ProtocolError, ServerUnavailableError):
+                        if body == 'required':
+                            raise
                     return receipt
             except (httpx.RequestError, ServerUnavailableError) as error:
                 if not isinstance(error, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)):
@@ -338,13 +375,20 @@ class API:
             raise error
 
     def _read_reply(self, response: httpx.Response, receipt: Reply, limit: int, key: Optional[str] = None) -> Reply:
-        data = bytearray()
-        for chunk in response.iter_bytes():
-            if time.perf_counter() - receipt.sent_at > self.settings.request_timeout:
+        try:
+            data = bytearray()
+            for chunk in response.iter_bytes():
+                if time.perf_counter() - receipt.headers_at > self.settings.request_timeout:
+                    raise ServerUnavailableError('The API response exceeded its time budget.', idempotency_key=key)
+                data.extend(chunk)
+                if len(data) > limit:
+                    raise ProtocolError('The API response exceeds the configured size limit.')
+            if time.perf_counter() - receipt.headers_at > self.settings.request_timeout:
                 raise ServerUnavailableError('The API response exceeded its time budget.', idempotency_key=key)
-            data.extend(chunk)
-            if len(data) > limit:
-                raise ProtocolError('The API response exceeds the configured size limit.')
+        except BaseException:
+            finish_address_response(response, False)
+            raise
+        finish_address_response(response, True)
         return replace(receipt, content=bytes(data), received_at=time.perf_counter())
 
     def _conflict_detail(self, response: httpx.Response, receipt: Reply, details: Tuple[str, ...]) -> Optional[str]:

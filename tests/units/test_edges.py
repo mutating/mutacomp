@@ -2,6 +2,7 @@
 
 import gc
 import hashlib
+import json
 import os
 import stat
 import threading
@@ -13,13 +14,15 @@ from email.utils import format_datetime
 from io import BytesIO
 from pathlib import Path
 from tarfile import open as open_tar
+from types import SimpleNamespace
 from uuid import uuid4
 
 import httpx
 import pytest
-from cantok import SimpleToken
+from cantok import ConditionToken, SimpleToken
 from throng.errors import InfrastructureError, InterruptedInstallationError
 
+import mutacomp.api as api_module
 from mutacomp import MutacompManager, Settings
 from mutacomp.api import API, Reply, ServerClock
 from mutacomp.errors import (
@@ -31,6 +34,15 @@ from mutacomp.errors import (
     OperationTimeoutError,
     ProtocolError,
     StateError,
+)
+from mutacomp.protocol import when
+from mutacomp.state import (
+    _actual_name,
+    _case_insensitive,
+    _exclusion_spec,
+    _is_windows_reparse_directory,
+    _matches,
+    _relative_to_root,
 )
 from tests.units.test_execution import result
 
@@ -91,7 +103,275 @@ def test_internal_symlinks_remain_portable(tmp_path, absolute, nested, target_ki
             names.add('nested')
         if target_kind == 'directory':
             names.add('target/data')
-        assert set(archive.getnames()) == names
+        archive_names = archive.getnames()
+        assert len(archive_names) == len(set(archive_names))
+        assert set(archive_names) == names
+
+
+def test_symlink_component_names_use_the_on_disk_case(tmp_path):
+    """A case-variant internal link must stay inside and get portable casing."""
+    probe = tmp_path / 'case-probe'
+    probe.write_text('probe')
+    if not (tmp_path / 'CASE-PROBE').exists():
+        pytest.skip('A case-insensitive filesystem is required')
+    root = tmp_path / 'CaseRoot'
+    target = root / 'Target.txt'
+    directory = root / 'Sub'
+    directory.mkdir(parents=True)
+    target.write_text('payload')
+    try:
+        (directory / 'link').symlink_to(str(target).swapcase())
+    except OSError:
+        pytest.skip('Symlink privileges unavailable')
+    with open_tar(fileobj=BytesIO(MutacompManager(root).read())) as archive:
+        link = archive.getmember('Sub/link')
+        assert link.issym()
+        assert link.linkname == '../Target.txt'
+
+
+def test_symlink_component_lookup_is_case_insensitive_and_best_effort(tmp_path, monkeypatch):
+    target = tmp_path / 'Target.txt'
+    target.write_text('payload')
+    assert _actual_name(tmp_path, 'Target.txt') == target
+    assert _actual_name(tmp_path, 'TARGET.TXT') == target
+    assert _actual_name(tmp_path, 'Cafe\u0301.txt') == tmp_path / 'Cafe\u0301.txt'
+    normalized = tmp_path / 'Café.txt'
+    normalized.write_text('payload')
+    assert _actual_name(tmp_path, 'Cafe\u0301.txt') == normalized
+    assert _actual_name(tmp_path, 'Missing.txt') == tmp_path / 'Missing.txt'
+    monkeypatch.setattr(os, 'scandir', lambda _path: (_ for _ in ()).throw(PermissionError('denied')))
+    assert _actual_name(tmp_path, 'TARGET.TXT') == tmp_path / 'TARGET.TXT'
+
+
+def test_ambiguous_symlink_component_case_is_not_guessed(tmp_path, monkeypatch):
+    monkeypatch.setattr(os, 'scandir', lambda _path: iter([
+        SimpleNamespace(name='Target.txt'), SimpleNamespace(name='target.txt'),
+    ]))
+    assert _actual_name(tmp_path, 'TARGET.TXT') == tmp_path / 'TARGET.TXT'
+
+
+def test_symlink_component_names_use_normalized_unicode(tmp_path):
+    """A normalization-variant internal link must get a portable archive linkname."""
+    root = tmp_path / 'Root'
+    target = root / 'Café.txt'
+    directory = root / 'Sub'
+    directory.mkdir(parents=True)
+    target.write_text('payload')
+    if not (root / 'Cafe\u0301.txt').exists():
+        pytest.skip('A normalization-insensitive filesystem is required')
+    try:
+        (directory / 'link').symlink_to(str(root / 'Cafe\u0301.txt'))
+    except OSError:
+        pytest.skip('Symlink privileges unavailable')
+    with open_tar(fileobj=BytesIO(MutacompManager(root).read())) as archive:
+        link = archive.getmember('Sub/link')
+        assert link.issym()
+        assert link.linkname == '../Café.txt'
+
+
+def test_relative_target_distinguishes_inside_and_outside(tmp_path):
+    root = tmp_path / 'root'
+    target = root / 'nested' / 'target'
+    target.parent.mkdir(parents=True)
+    target.write_text('payload')
+    assert _relative_to_root(root, target) == target
+    assert _relative_to_root(root, tmp_path) is None
+
+
+def test_exclusions_normalize_case_and_unicode():
+    spec = _exclusion_spec(['Secret.txt', 'Café.txt', '!keep.txt'], True)
+    assert _matches(spec, 'Secret.txt', False, True)
+    assert _matches(spec, 'secret.txt', False, True)
+    assert _matches(spec, 'Cafe\u0301.txt', False, True)
+    assert not _matches(spec, 'other.txt', False, True)
+    assert not _matches(spec, 'keep.txt', False, True)
+    normalized = _exclusion_spec(['Café.txt'], False)
+    assert _matches(normalized, 'Cafe\u0301.txt', False, False)
+    assert not _matches(normalized, 'café.txt', False, False)
+    decomposed = _exclusion_spec(['Cafe\u0301.txt'], False)
+    assert _matches(decomposed, 'Café.txt', False, False)
+    assert _matches(decomposed, 'Cafe\u0301.txt', False, False)
+
+
+def test_case_insensitive_probe_is_best_effort(tmp_path, monkeypatch):
+    empty = tmp_path / 'Empty'
+    empty.mkdir()
+    assert _case_insensitive(empty) is (os.name == 'nt')
+    digits = tmp_path / 'Digits'
+    digits.mkdir()
+    (digits / '123').write_text('digits')
+    assert _case_insensitive(digits) is (os.name == 'nt')
+    assert _case_insensitive(tmp_path / 'missing') is (os.name == 'nt')
+    (digits / 'Probe.txt').write_text('probe')
+    with monkeypatch.context() as scope:
+        scope.setattr(os, 'lstat', lambda _path: (_ for _ in ()).throw(OSError('unavailable')))
+        assert _case_insensitive(digits) is (os.name == 'nt')
+
+
+def test_case_insensitive_probe_uses_root_entries_not_ancestors(tmp_path, monkeypatch):
+    root = tmp_path / 'RootCase'
+    root.mkdir()
+    child = root / 'Probe.txt'
+    child.write_text('probe')
+    swapped = root / 'pROBE.TXT'
+    original_lstat = os.lstat
+
+    def missing_swapped(path):
+        if Path(path) == swapped:
+            raise FileNotFoundError
+        return original_lstat(path)
+
+    with monkeypatch.context() as scope:
+        scope.setattr(os, 'lstat', missing_swapped)
+        assert not _case_insensitive(root)
+
+    def aliased_swapped(path):
+        if Path(path) == swapped:
+            return original_lstat(child)
+        return original_lstat(path)
+
+    with monkeypatch.context() as scope:
+        scope.setattr(os, 'lstat', aliased_swapped)
+        assert _case_insensitive(root)
+
+
+def test_exclusions_match_host_case_aliases(tmp_path):
+    root = tmp_path / 'CaseRoot'
+    root.mkdir()
+    (root / 'Secret.txt').write_text('secret')
+    (root / 'keep.txt').write_text('keep')
+    case_insensitive = (root / 'secret.txt').exists()
+    with open_tar(fileobj=BytesIO(MutacompManager(root, exclude=['secret.txt']).read())) as archive:
+        names = set(archive.getnames())
+    assert ('Secret.txt' not in names) is case_insensitive
+    assert 'keep.txt' in names
+
+
+def test_exclusions_match_case_with_a_unicode_root_name(tmp_path):
+    root = tmp_path / '\u0131stanbul'
+    root.mkdir()
+    (root / 'Secret.txt').write_text('secret')
+    (root / 'keep.txt').write_text('keep')
+    if not (root / 'secret.txt').exists():
+        pytest.skip('A case-insensitive filesystem is required')
+    with open_tar(fileobj=BytesIO(MutacompManager(root, exclude=['secret.txt']).read())) as archive:
+        assert set(archive.getnames()) == {'keep.txt'}
+
+
+@pytest.mark.parametrize('pattern', ['Café.txt', 'Cafe\u0301.txt'])
+def test_exclusions_match_host_unicode_aliases(pattern, tmp_path):
+    root = tmp_path / 'UnicodeRoot'
+    root.mkdir()
+    (root / 'Café.txt').write_text('unicode')
+    (root / 'keep.txt').write_text('keep')
+    if not (root / 'Cafe\u0301.txt').exists():
+        pytest.skip('A normalization-insensitive filesystem is required')
+    with open_tar(fileobj=BytesIO(MutacompManager(root, exclude=[pattern]).read())) as archive:
+        assert set(archive.getnames()) == {'keep.txt'}
+
+
+def test_excluded_descendants_of_included_directories_are_not_archived(tmp_path):
+    root = tmp_path / 'NestedExclusions'
+    keep = root / 'keep'
+    keep.mkdir(parents=True)
+    (keep / 'included.txt').write_text('included')
+    (keep / 'secret.txt').write_text('secret')
+    with open_tar(fileobj=BytesIO(MutacompManager(root, exclude=['keep/secret.txt']).read())) as archive:
+        names = archive.getnames()
+    assert names == ['keep', 'keep/included.txt']
+    assert len(names) == len(set(names))
+
+
+@pytest.mark.parametrize(('value', 'microsecond', 'hour'), [
+    ('2026-12-08T12:00:20Z', 0, 12),
+    ('2026-12-08T12:00:20.8Z', 800000, 12),
+    ('2026-12-08T12:00:20.80Z', 800000, 12),
+    ('2026-12-08T12:00:20.1234567Z', 123456, 12),
+    ('2026-12-08T12:00:20.0000001Z', 0, 12),
+    ('2026-12-08T12:00:20.123456789+02:00', 123456, 10),
+    ('2026-12-08T04:00:20.123456789-04:00', 123456, 8),
+    ('2026-12-08T12:00:20.1234567+0000', 123456, 12),
+    ('2026-12-08T04:00:20.123456789-0400', 123456, 8),
+    ('2026-12-08T12:00:20+0000', 0, 12),
+    ('2026-12-08T12:00:20z', 0, 12),
+    ('2026-12-08T12:00:20.123456789z', 123456, 12),
+])
+def test_api_timestamps_accept_arbitrary_fractional_precision(value, microsecond, hour):
+    timestamp = when(value)
+    assert timestamp.microsecond == microsecond
+    assert timestamp.hour == hour
+    assert timestamp.tzinfo == timezone.utc
+
+
+def test_windows_directory_symlink_tag_is_not_a_junction():
+    symlink = SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_file_attributes=0x400, st_reparse_tag=0xA000000C)
+    junction = SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_file_attributes=0x400, st_reparse_tag=0xA0000003)
+    assert _is_windows_reparse_directory(symlink) is False
+    assert _is_windows_reparse_directory(junction) is True
+
+
+@pytest.mark.parametrize('excluded', [False, True])
+def test_windows_directory_junction_is_rejected_or_excluded(excluded, tmp_path, monkeypatch):
+    root = tmp_path / 'JunctionRoot'
+    junction = root / 'junction'
+    junction.mkdir(parents=True)
+    (junction / 'outside.txt').write_text('outside')
+    original_lstat = Path.lstat
+
+    def fake_lstat(self):
+        info = original_lstat(self)
+        if self == junction:
+            return SimpleNamespace(st_mode=info.st_mode, st_file_attributes=0x400, st_reparse_tag=0xA0000003)
+        return info
+
+    monkeypatch.setattr(Path, 'lstat', fake_lstat)
+    visited = []
+    original_scandir = os.scandir
+    def recording_scandir(path='.'):
+        visited.append(Path(path))
+        return original_scandir(path)
+    monkeypatch.setattr(os, 'scandir', recording_scandir)
+    manager = MutacompManager(root, exclude=['junction/'] if excluded else None)
+    if excluded:
+        with open_tar(fileobj=BytesIO(manager.read())) as archive:
+            assert archive.getnames() == []
+        assert junction not in visited
+    else:
+        with pytest.raises(StateError, match='junction'):
+            manager.read()
+
+
+def test_excluded_directories_are_not_traversed(tmp_path, monkeypatch):
+    root = tmp_path / 'PrunedRoot'
+    ignored = root / 'ignored'
+    keep = root / 'keep'
+    ignored.mkdir(parents=True)
+    keep.mkdir()
+    (ignored / 'secret.txt').write_text('secret')
+    (keep / 'included.txt').write_text('included')
+    visited = []
+    original_scandir = os.scandir
+    def recording_scandir(path='.'):
+        visited.append(Path(path))
+        return original_scandir(path)
+    monkeypatch.setattr(os, 'scandir', recording_scandir)
+    with open_tar(fileobj=BytesIO(MutacompManager(root, exclude=['ignored/']).read())) as archive:
+        assert set(archive.getnames()) == {'keep', 'keep/included.txt'}
+    assert ignored not in visited
+
+
+def test_windows_reparse_entry_reported_as_file_is_rejected(tmp_path, monkeypatch):
+    root = tmp_path / 'ReparseRoot'
+    root.mkdir()
+    junction = root / 'junction'
+    monkeypatch.setattr(os, 'walk', lambda *_args, **_kwargs: iter([(str(root), [], ['junction'])]))
+    original_lstat = Path.lstat
+    monkeypatch.setattr(Path, 'lstat', lambda self: (
+        SimpleNamespace(st_mode=stat.S_IFDIR, st_file_attributes=0x400, st_reparse_tag=0xA0000003)
+        if self == junction else original_lstat(self)
+    ))
+    with pytest.raises(StateError, match='junction'):
+        MutacompManager(root).read()
 
 
 @pytest.mark.parametrize('mode', ['file', 'header', 'padding'])
@@ -101,6 +381,22 @@ def test_state_size_limit_includes_archive_overhead(tmp_path, mode):
         (tmp_path / 'data').write_bytes(b'x' * (1024 if mode == 'file' else 0))
     with pytest.raises(StateError):
         MutacompManager(tmp_path, settings=Settings(max_artifact_bytes=128)).read()
+
+
+def test_hardlinked_state_files_are_counted_once(tmp_path):
+    """Hardlinks share one tar payload and must not trigger the artifact cap twice."""
+    first = tmp_path / 'first'
+    second = tmp_path / 'second'
+    first.write_bytes(b'x' * 60000)
+    os.link(first, second)
+    unconstrained = MutacompManager(tmp_path, settings=Settings(max_artifact_bytes=150000)).read()
+    state = MutacompManager(tmp_path, settings=Settings(max_artifact_bytes=len(unconstrained))).read()
+    assert state == unconstrained
+    with open_tar(fileobj=BytesIO(state)) as archive:
+        members = {member.name: member for member in archive.getmembers()}
+    assert members['first'].isreg()
+    assert members['second'].islnk()
+    assert members['second'].linkname == 'first'
 
 
 @pytest.mark.parametrize('native', [False, True])
@@ -224,6 +520,30 @@ def test_http_date_rounding_cannot_overestimate_remote_lease():
     assert deadline == 159
 
 
+def test_reply_watchdog_deadline_uses_the_latest_server_clock_bound():
+    current = datetime(2026, 10, 21, 12, 0, tzinfo=timezone.utc)
+    reply = Reply(b'', {'date': format_datetime(current)}, 100, 100.7, 100.7, 100)
+    expiry = current + timedelta(seconds=0.05)
+    assert reply.deadline(expiry) == pytest.approx(99.05)
+    assert reply.watchdog_deadline(expiry) == pytest.approx(100.75)
+
+
+def test_reply_deadlines_without_a_server_date_use_the_current_clock(monkeypatch):
+    current = datetime(2026, 10, 21, 12, 0, tzinfo=timezone.utc)
+
+    class FrozenDate(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return current.astimezone(tz) if tz is not None else current.replace(tzinfo=None)
+
+    monkeypatch.setattr(api_module, 'datetime', FrozenDate)
+    monkeypatch.setattr(api_module.time, 'perf_counter', lambda: 500.0)
+    reply = Reply(b'', {}, 10, 490, 490, 10)
+    expiry = current + timedelta(seconds=30)
+    assert reply.deadline(expiry) == pytest.approx(530.0)
+    assert reply.watchdog_deadline(expiry) == pytest.approx(530.0)
+
+
 @pytest.mark.parametrize(('date_change', 'received_at', 'event_upper'), [
     (0, 100.55, 111.67), (1, 101.65, 111.67), (2, 101.85, 111.52),
     (-1, 101.65, 114.32), (10, 101.65, 103.32),
@@ -254,6 +574,16 @@ def test_a_fresh_date_after_a_stale_renewal_keeps_the_earlier_event_bound(anothe
     assert reply.event_observed_by(event.isoformat(), clock) == pytest.approx(131.67)
 
 
+def test_exact_explicit_state_is_uploaded(configured, api_stub):
+    configured.settings.max_artifact_bytes = 3
+    isolate = configured.get(b'abc')
+    try:
+        upload = next(request for request in api_stub.requests if request.url.path == '/v1/artifacts')
+        assert upload.content == b'abc'
+    finally:
+        isolate.kill()
+
+
 @pytest.mark.parametrize('command', ['', ' ', 'x\0y', pytest.param('x' * 65537, id='too-long'), None])
 def test_invalid_command_does_not_contact_command_api(command, configured, api_stub):
     """Reject invalid commands without overflowing Windows environment limits in pytest metadata."""
@@ -262,6 +592,14 @@ def test_invalid_command_does_not_contact_command_api(command, configured, api_s
         with pytest.raises(ValueError, match='Command must'):
             isolate.run(command)
         assert len(api_stub.requests) == count
+
+
+def test_command_at_exact_length_limit_is_accepted(configured, api_stub):
+    command = 'x' * 65536
+    with configured.scope as isolate:
+        assert isolate.run(command).success
+    submitted = [json.loads(request.content)['command'] for request in api_stub.requests if request.url.path.endswith('/commands')]
+    assert submitted == [command]
 
 
 @pytest.mark.parametrize('body', [[], [{}, {}], [{'id': 'bad'}], [{'id': None}], [{'status': 'running', 'result': {}}]])
@@ -299,12 +637,19 @@ def test_snapshot_waiting_and_failures_are_bounded(mode, configured, api_stub):
             isolate._lease.stop.set()
 
 
-@pytest.mark.parametrize('phase', ['before', 'between'])
+@pytest.mark.parametrize('phase', ['before', 'submission', 'between'])
 def test_package_installation_canceled_before_launch(phase, configured, api_stub):
-    """Prevent cancellation between packages from being reported as a pip failure or launching another package."""
+    """Prevent cancellation between packages or during submission from being reported as a pip failure."""
+    checks = 0
     token = SimpleToken()
     if phase == 'before':
         token.cancel()
+    elif phase == 'submission':
+        def check_token():
+            nonlocal checks
+            checks += 1
+            return checks > 1
+        token = ConditionToken(check_token, caching=False, suppress_exceptions=False)
     else:
         def complete(_request):
             token.cancel()
@@ -313,10 +658,12 @@ def test_package_installation_canceled_before_launch(phase, configured, api_stub
     with configured.scope as isolate:
         with pytest.raises(InterruptedInstallationError):
             isolate.install('package', 'next-package', token=token)
+        if phase == 'submission':
+            assert checks == 2
         for package in ('', ' ', 'bad\0package'):
             with pytest.raises(ValueError, match='Package names'):
                 isolate.install(package)
-        assert sum(r.url.path.endswith('/commands') for r in api_stub.requests) == (0 if phase == 'before' else 1)
+        assert sum(r.url.path.endswith('/commands') for r in api_stub.requests) == (0 if phase in ('before', 'submission') else 1)
 
 
 @pytest.mark.parametrize('mutation', ['wrong_computer', 'huge_score', 'invalid_time', 'wrong_name', 'missing_row', 'deep_json'])

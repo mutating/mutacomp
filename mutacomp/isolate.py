@@ -1,6 +1,7 @@
 """Remote command execution with independent lease and cancellation monitoring."""
 
 import builtins
+import os
 import shlex
 import sys
 import threading
@@ -391,7 +392,11 @@ class _Lease:
         self._renewal_done.set()
         self._unconfirmed_renewal_at: Optional[float] = None
         self._schedule_renewal(reply, payload)
+        self._pid = os.getpid()
         self.thread = threading.Thread(target=self._run, name='mutacomp-lease-' + isolate_id, daemon=True)
+
+    def _owns_process(self) -> bool:
+        return os.getpid() == self._pid
 
     def _schedule_renewal(self, reply: Reply, payload: Dict[str, object]) -> None:
         expiry = when(payload.get('expires_at'))
@@ -554,6 +559,7 @@ class _Lease:
     def set_pending(self, pending: Optional[_Pending]) -> None:
         with self.lock:
             self.pending = pending
+            self._schedule_changed.notify()
 
     def observe_command_status(self, pending: _Pending, receipt: _CommandStatus) -> Optional[IsolateLostError]:
         with self.lock:
@@ -981,6 +987,8 @@ class _Lease:
             self.thread.join()
 
     def delete(self, *, retry_transient: bool = False) -> None:
+        if not self._owns_process():
+            return
         with self._delete_lock:
             retry = retry_transient and isinstance(self._delete_error, ServerUnavailableError) and self.loss is None
             if retry or (self._delete_error is None and not self.destruction_accepted):
@@ -1080,8 +1088,11 @@ class _Lease:
             deadlines = [self.renew_at, now + float(self.api.settings.poll_interval)]
             if self.deadline is not None:
                 deadlines.append(self.deadline)
-            if self.pending is not None and self.pending.cancel_deadline is not None and not self.pending.changed.is_set():
-                deadlines.append(self.pending.cancel_deadline)
+            if self.pending is not None:
+                if self.pending.cancel_deadline is None:
+                    deadlines.append(self.pending.deadline)
+                elif not self.pending.changed.is_set():
+                    deadlines.append(self.pending.cancel_deadline)
             self._schedule_changed.wait(max(0.0, min(deadlines) - now))
             return self.stop.is_set()
 
@@ -1109,6 +1120,9 @@ class _Lease:
                 return None
             if type(pending.token) is DefaultToken:
                 return pending, False
+            if type(pending.token) is SimpleToken:
+                # A plain token cannot publish callback work or block lease cleanup.
+                return pending, not pending.token
             self._checking_token = pending
             uncertainty = pending.callback_uncertainty
             previously_unconfirmed = uncertainty.callback_unconfirmed is True
@@ -1511,9 +1525,13 @@ class MutacompIsolate(AbstractIsolate):
         self._id = isolate_id
         self._computer_id = computer_id
         self._lease = lease
+        self._pid = os.getpid()
         self._setting_up = True
         self._setup_results: List[RunResultProtocol] = []
         self._closed = False
+
+    def _owns_process(self) -> bool:
+        return os.getpid() == self._pid and self._lease._owns_process()
 
     def _finish_setup(self) -> None:
         with self._work():
@@ -1579,6 +1597,11 @@ class MutacompIsolate(AbstractIsolate):
         return _WorkScope(self._work_lifetime(read_only=read_only, allow_closed=allow_closed, defer_constructor=defer_constructor))
 
     def _work_lifetime(self, *, read_only: bool, allow_closed: bool, defer_constructor: bool) -> Generator[bool, Optional[BaseException], Optional[_FramedFailure]]:
+        if not self._owns_process():
+            self._closed = True
+            with suppress(Exception):
+                self._api.close()
+            raise IsolateClosedError('The isolate belongs to another process.')
         work = self._callback_work
         depth = work.depth
         scope = self._scope_reports
@@ -1680,7 +1703,10 @@ class MutacompIsolate(AbstractIsolate):
 
     def _defer_scope_retry(self) -> bool:
         scope = self._scope_reports
-        return scope is not None and scope.thread is threading.current_thread()
+        if scope is None:
+            # During package or preparation setup the isolate has not been exposed to callbacks yet.
+            return self._setting_up
+        return scope.thread is threading.current_thread()
 
     def _invoke_scope_callback(self, callback: Callable[[], _CallbackValue], commands: _CallbackCommands) -> _CallbackValue:
         scope = self._scope_reports
@@ -1719,6 +1745,11 @@ class MutacompIsolate(AbstractIsolate):
         return IsolateResourcesDescription(shared=True, shared_with=None, internet=True)
 
     def kill(self) -> None:
+        if not self._owns_process():
+            self._closed = True
+            with suppress(Exception):
+                self._api.close()
+            return
         with self._kill_lock:
             with self._state_lock:
                 if self._closed:
@@ -2008,11 +2039,13 @@ class MutacompIsolate(AbstractIsolate):
         self._check_before_work()
         if not isinstance(command, str) or not command.strip() or len(command) > 65536 or '\0' in command:
             raise ValueError('Command must be nonempty text of at most 65536 characters without NUL.')
+        settings = self._api.settings
+        for value in (command, settings.cwd, settings.image, *settings.env.keys(), *settings.env.values()):
+            value.encode('utf-8')
         if not self._evaluate_token(token):
             skipped = MutacompResult(success=False, killed_by_token=True)
             self._lease.cleanup.results += (skipped,)
             return skipped
-        settings = self._api.settings
         pending: Optional[_Pending] = None
         status: Optional[str] = None
         accepted = False
@@ -2055,7 +2088,7 @@ class MutacompIsolate(AbstractIsolate):
                 if accepted_status is not None:
                     self._lease.observe_command_status(pending, accepted_status)
                 if pending.terminal_status is None:
-                    pending.deadline = reply.deadline(when(payload.get('queued_deadline'))) + settings.command_timeout
+                    pending.deadline = reply.watchdog_deadline(when(payload.get('queued_deadline'))) + settings.command_timeout
                     self._lease.set_pending(pending)
                 status, result_payload = self._await_command(pending)
             except BaseException as error:
@@ -2145,14 +2178,30 @@ class MutacompIsolate(AbstractIsolate):
             raise failure
         # An accepted operation can have a terminal result even when its lease worker stops.
         terminal_known = pending is not None and pending.terminal_status is not None
+        # A failed deadline cancellation belongs to completion attribution, not to a poll whose
+        # result read is still working; a failed token cancellation must keep failing the run.
+        cancel_only = (
+            not terminal_known
+            and self._lease.failure is None
+            and isinstance(failure, ServerUnavailableError)
+            and pending is not None
+            and pending.cancel_source == 'deadline'
+        )
         try:
-            return self._api.request(method, path, payload=payload, attempts=attempts if terminal_known else 1), failure
+            reply = self._api.request(method, path, payload=payload, attempts=attempts if terminal_known else 1)
         except APIError as error:
             if not _request_unavailable(error):
                 raise
             failure = _prefer_new_diagnosis(self._lease.loss, failure)
             failure.__cause__ = error
             return failure
+        if cancel_only and pending is not None:
+            # The refused cancellation woke this poll through the one-way latch. Consume the
+            # stale wake so the caller paces the next poll instead of spinning on it; a lost
+            # wake is harmless because each iteration re-checks state and self-paces.
+            with self._lease.lock:
+                pending.changed.clear()
+        return reply, None if cancel_only else failure
 
     def _await_command(self, pending: _Pending) -> Tuple[str, Dict[str, object]]:
         command_id = pending.identifier
@@ -2182,7 +2231,16 @@ class MutacompIsolate(AbstractIsolate):
                     latest = failure if isinstance(failure, IsolateLostError) else final_failure
                     raise _prefer_new_diagnosis(self._lease.loss, latest)
                 if failure is None:
-                    pending.changed.wait(float(self._api.settings.poll_interval))
+                    poll_interval = float(self._api.settings.poll_interval)
+                    now = time.perf_counter()
+                    wait_for = poll_interval
+                    if pending.cancel_deadline is not None:
+                        wait_for = min(wait_for, max(0.0, pending.cancel_deadline - now))
+                    else:
+                        wait_for = min(wait_for, max(0.0, pending.deadline - now))
+                    if wait_for <= 0:
+                        wait_for = min(poll_interval, 0.01) if poll_interval > 0 else 0.01
+                    pending.changed.wait(wait_for)
                     continue
                 final_failure = self._reconcile_command(pending, failure)
                 if isinstance(final_failure, IsolateLostError):
@@ -2471,6 +2529,8 @@ class MutacompIsolate(AbstractIsolate):
                 if not package.strip() or '\0' in package:
                     raise ValueError('Package names must be nonempty strings without NUL.')
                 result = self.run('python3 -m pip install -- ' + shlex.quote(package), token=token)
+                if isinstance(result, MutacompResult) and result.killed_by_token:
+                    raise InterruptedInstallationError('Package installation was canceled.')
                 if not result.success:
                     self._raise_failed_step(CannotInstallDependencyError('Remote package installation failed.', result))
                 if isinstance(result, MutacompResult) and result._isolate_lost:

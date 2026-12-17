@@ -19,7 +19,7 @@
 
 Run [throng](https://github.com/mutating/throng) commands on your Mutating Compute fleet. Personal and organization tokens share the same API; the server selects the available computers.
 
-Requires Python 3.8+ and throng 0.0.12+. The remote platform is fixed to `linux / arm64 / powercell-ubuntu-arm64-v1`.
+Requires Python 3.8+ and throng 0.0.13+. The remote platform is fixed to `linux / arm64 / powercell-ubuntu-arm64-v1`.
 
 ## Contents
 
@@ -141,7 +141,7 @@ Checks server connectivity/readiness and token availability/validity without pro
 
 Exit status is **0** only when the server is ready and the token is accepted; **1** otherwise. A failed network request, unavailable endpoint, malformed reply, or server error means token validity is **unknown**. A 401/403 means the token is invalid or lacks permissions. A health response can prove connectivity while reporting that the server is not ready. Invalid CLI usage exits **2**.
 
-The corresponding programmatic method `manager.status()` returns a `Status` value with `server_connected`, `server_ready`, `token_available`, `token_valid` (`True`, `False`, or `None`), `token_source`, and `error`.
+The corresponding programmatic method `manager.status()` returns a `Status` value with `server_connected`, `server_ready`, `token_available` (`True`, `False`, or `None` when the keyring is unreadable), `token_valid` (`True`, `False`, or `None`), `token_source`, and `error`.
 
 ## Credentials
 
@@ -214,6 +214,7 @@ Permission, network, HTTP, and malformed-data failures raise `MetadataError`, ra
 ### Retries and idempotency
 
 - Retryable connection failures and HTTP 408/425/429/5xx use bounded retries. Isolate creation, command submission, and snapshots retain the same idempotency key across transport retries. The client sends `retry_allowed=false` to the server when allocating an isolate. An uncertain API error exposes `idempotency_key` where available, and the operation may already have happened.
+- Every API hostname uses all addresses returned by DNS. An address that fails during connection or TLS establishment is skipped for the current request, and safe idempotent requests continue with the next address; API retries can rotate after an uncertain response. The address that completed the last successful (2xx) HTTP response is cached in `~/.cache/mutacomp/addresses.json` and tried first on later calls. This keeps clients behind partial geoblocks working without waiting for an unavailable address every time.
 - An uncertain command submission or a malformed acceptance response disables further execution, snapshots, and metadata requests on that isolate. A known command ID is canceled on a best-effort basis; create a new isolate rather than continuing an uncertain sequence.
 - Artifact uploads are not retried after an uncertain response because the current API does not support upload idempotency. Unknown remote IDs cannot be cleaned up by the client; server retention/expiry applies. Known failed allocations are cleaned up on a best-effort basis, preserving the original error.
 

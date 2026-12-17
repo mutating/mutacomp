@@ -186,7 +186,7 @@ def mock_api(tmp_path):
                 if path.endswith('/benchmark-results'):
                     # Fixtures keep the latest suite separate from older measurements.
                     rows = state.benchmarks
-                    if parse_qs(parsed.query).get('latest_only', ['true'])[0].lower() == 'false':
+                    if parse_qs(parsed.query).get('latest_only') != ['true']:
                         rows = state.benchmark_history + rows
                     return self.respond(state.benchmark_status, rows)
                 return self.respond(404, {'detail': 'Resource not found'})
@@ -249,4 +249,5 @@ def cli_environment(mock_api, tmp_path):
         **os.environ, 'PYTHONPATH': str(root), 'PYTHON_KEYRING_BACKEND': 'tests.keyring_backend.FileKeyring',
         'MUTACOMP_TEST_KEYRING': str(tmp_path / 'test-vault.json'), 'MUTACOMP_API_URL': mock_api.url,
         'MUTACOMP_POLL_INTERVAL': '0.01', 'MUTACOMP_RETRY_BACKOFF': '0.0',
+        'HOME': str(tmp_path), 'USERPROFILE': str(tmp_path),
     }

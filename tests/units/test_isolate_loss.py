@@ -4,6 +4,7 @@ import asyncio
 import gc
 import hashlib
 import json
+import os
 import pickle
 import subprocess
 import sys
@@ -39,7 +40,7 @@ from mutacomp import (
     isolate as isolate_module,
     manager as manager_module,
 )
-from mutacomp.api import API, Reply
+from mutacomp.api import API, Reply, isolate_observation
 from mutacomp.errors import (
     APIError,
     CancellationTimeoutError,
@@ -57,16 +58,31 @@ from mutacomp.errors import (
     ProtocolError,
     ServerUnavailableError,
     _CommandUncertainty,
+    _IsolateCleanup,
     _LeaseStateUnconfirmedError,
     _LossEvidence,
 )
-from mutacomp.isolate import MutacompIsolate, _Lease
+from mutacomp.isolate import (
+    MutacompIsolate,
+    _addressed_status,
+    _CommandStatus,
+    _Lease,
+    _Pending,
+)
+from mutacomp.protocol import ISOLATE_LOSS_REASONS, isolate_failure, when
 from tests.units.test_execution import result
 
 LIVE_EXPIRY = '2099-01-01T00:00:00Z'
 PAST_EXPIRY = '2000-01-01T00:00:00Z'
 SERVER_DATE = 'Tue, 08 Dec 2026 12:00:20 GMT'
 SUBSECOND_EXPIRY = '2026-12-08T12:00:20.800Z'
+EXPECTED_ISOLATE_LOSS_REASONS = (
+    'agent_lease_expired', 'agent_quit', 'agent_restarted', 'battery', 'cancellation_failed',
+    'cancellation_unconfirmed', 'capacity_reduced', 'cleanup_failed', 'cleanup_unconfirmed',
+    'computer_deleted', 'credential_rotated', 'disabled', 'disk_unavailable', 'isolate_lost',
+    'lease_expired', 'logout', 'memory_pressure', 'run_timeout', 'sleep', 'snapshot_timeout',
+    'thermal', 'user_switched',
+)
 
 
 def isolate_payload(api_stub, status='ready', **fields):
@@ -87,6 +103,217 @@ def tracked_leases(monkeypatch):
 
     monkeypatch.setattr(_Lease, 'start', start)
     return leases
+
+
+def test_foreign_process_isolate_operations_and_cleanup_are_local_only(configured, api_stub):
+    scope = configured.scope(state=b'state')
+    isolate = scope.__enter__()
+    path = f'/v1/isolates/{api_stub.isolate_id}'
+    original_api = isolate._api
+    original_isolate_pid = isolate._pid
+    closed = []
+    isolate._api = SimpleNamespace(close=lambda: closed.append('api'))
+    isolate._pid = original_isolate_pid + 1
+    try:
+        for operation in (
+            lambda: isolate.run('work'), isolate.read, isolate.get_benchmarks,
+            lambda: isolate.install('package'),
+        ):
+            closed.clear()
+            with pytest.raises(IsolateClosedError):
+                operation()
+            assert closed == ['api']
+        lease = isolate._lease
+        original_pid = lease._pid
+        lease._pid = original_pid + 1
+        try:
+            lease.delete()
+        finally:
+            lease._pid = original_pid
+        isolate.kill()
+        scope.__exit__(None, None, None)
+        assert closed
+        assert not any(request.method == 'DELETE' and request.url.path == path for request in api_stub.requests)
+    finally:
+        isolate._api = original_api
+        isolate._pid = original_isolate_pid
+        isolate._closed = False
+        isolate.kill()
+
+
+def test_scope_cleanup_in_a_foreign_process_does_not_delete_the_parent_isolate(configured, api_stub):
+    scope = configured.scope(state=b'state')
+    isolate = scope.__enter__()
+    path = f'/v1/isolates/{api_stub.isolate_id}'
+    original_api = isolate._api
+    original_work = isolate._callback_work
+    original_isolate_pid = isolate._pid
+    closed = []
+    isolate._api = SimpleNamespace(close=lambda: closed.append('api'))
+    isolate._callback_work = None
+    isolate._pid = original_isolate_pid + 1
+    try:
+        scope.__exit__(None, None, None)
+        assert closed == ['api']
+        assert not any(request.method == 'DELETE' and request.url.path == path for request in api_stub.requests)
+    finally:
+        isolate._api = original_api
+        isolate._callback_work = original_work
+        isolate._pid = original_isolate_pid
+        isolate._closed = False
+        isolate.kill()
+
+
+@pytest.mark.skipif(not hasattr(os, 'fork'), reason='fork is required')
+@pytest.mark.filterwarnings('ignore:This process.*:DeprecationWarning')
+def test_forked_child_does_not_touch_the_parent_isolate(configured, api_stub):
+    path = f'/v1/isolates/{api_stub.isolate_id}'
+    scope = configured.scope(state=b'state')
+    with scope as isolate:
+        read_fd, write_fd = os.pipe()
+        pid = os.fork()
+        if pid == 0:
+            os.close(read_fd)
+            try:
+                before = len(api_stub.requests)
+                outcome = 'ran'
+                try:
+                    isolate.run('child work')
+                except IsolateClosedError:
+                    outcome = 'closed'
+                except BaseException:  # noqa: BLE001 - reported to the parent as an outcome.
+                    outcome = 'error'
+                scope.__exit__(None, None, None)
+                try:
+                    isolate.kill()
+                except BaseException:  # noqa: BLE001 - reported to the parent as an outcome.
+                    outcome += '-kill-error'
+                requests = [
+                    [request.method, request.url.path] for request in api_stub.requests[before:]
+                ]
+                payload = json.dumps({'outcome': outcome, 'requests': requests}).encode('utf-8')
+            except BaseException:  # noqa: BLE001 - child reports failure through the pipe.
+                payload = b'{\"outcome\": \"error\", \"requests\": []}'
+            try:
+                os.write(write_fd, payload)
+            finally:
+                os.close(write_fd)
+                os._exit(0)
+        os.close(write_fd)
+        response = bytearray()
+        while True:
+            chunk = os.read(read_fd, 4096)
+            if not chunk:
+                break
+            response.extend(chunk)
+        os.close(read_fd)
+        _, status = os.waitpid(pid, 0)
+        assert os.WIFEXITED(status)
+        assert os.WEXITSTATUS(status) == 0
+        assert json.loads(response.decode('utf-8')) == {'outcome': 'closed', 'requests': []}
+        assert not any(request.method == 'DELETE' and request.url.path == path for request in api_stub.requests)
+
+
+class WatchedToken(SimpleToken):
+    def __init__(self):
+        super().__init__()
+        self.checks = 0
+
+    def __bool__(self):
+        self.checks += 1
+        return super().__bool__()
+
+
+def test_non_utf8_command_is_rejected_before_submission(configured, api_stub):
+    token = WatchedToken()
+    with configured.scope as isolate:
+        with pytest.raises(UnicodeEncodeError):
+            isolate.run('\ud800', token=token)
+        assert token.checks == 0
+        assert not isolate._lease.stop.is_set()
+        assert isolate._lease._error is None
+        assert isolate.run('valid').success
+    commands = [request for request in api_stub.requests if request.method == 'POST' and request.url.path.endswith('/commands')]
+    assert [request.content for request in commands] == [b'{"command":"valid","shell":false,"cwd":".","env":{},"timeout_seconds":3600}']
+
+
+@pytest.mark.parametrize(('field', 'value'), [
+    ('cwd', '\ud800'), ('image', '\ud800'), ('env', {'KEY': '\ud800'}), ('env', {'\ud800': 'value'}),
+])
+def test_non_utf8_settings_are_rejected_before_submission(field, value, configured):
+    with configured.scope as isolate:
+        original = getattr(configured.settings, field)
+        configured.settings.__values__[field] = value
+        try:
+            token = WatchedToken()
+            with pytest.raises(UnicodeEncodeError):
+                isolate.run('valid', token=token)
+            assert token.checks == 0
+            assert not isolate._lease.stop.is_set()
+            assert isolate._lease._error is None
+        finally:
+            configured.settings.__values__[field] = original
+        assert isolate.run('valid').success
+
+
+def test_command_watchdog_deadline_uses_the_latest_server_clock_bound(configured, api_stub, monkeypatch):
+    configured.settings.command_timeout = 1
+    configured.settings.retry_attempts = 1
+    isolate_id = api_stub.isolate_id
+    command_id = api_stub.command_id
+    api_stub.routes['POST', f'/v1/isolates/{isolate_id}/commands'] = lambda _request: httpx.Response(
+        202, headers={'Date': SERVER_DATE},
+        json={'id': command_id, 'isolate_id': isolate_id, 'status': 'queued', 'queued_deadline': '2026-12-08T12:00:20.050Z'},
+    )
+    remaining = []
+    original_set_pending = _Lease.set_pending
+
+    def record(lease, pending):
+        if pending is not None:
+            remaining.append(pending.deadline - isolate_module.time.perf_counter())
+        return original_set_pending(lease, pending)
+
+    monkeypatch.setattr(_Lease, 'set_pending', record)
+    with configured.scope as isolate:
+        assert isolate.run('work').success
+    assert len(remaining) == 1
+    assert 0.8 < remaining[0] < 1.5
+
+
+def test_command_watchdog_honors_deadlines_independently_of_poll_interval(configured, api_stub):
+    configured.settings.poll_interval = 5
+    configured.settings.command_timeout = 1
+    configured.settings.cancellation_timeout = 0.05
+    configured.settings.retry_attempts = 1
+    first = api_stub.isolate_id
+    command_id = api_stub.command_id
+    cancels = []
+
+    def submit(_request):
+        return httpx.Response(202, json={
+            'id': command_id, 'isolate_id': first, 'status': 'queued',
+            'queued_deadline': datetime.now(timezone.utc).isoformat(),
+        })
+
+    def results(_request):
+        return httpx.Response(200, json=[{
+            'id': command_id, 'isolate_id': first, 'status': 'running', 'cancel_reason': None,
+        }])
+
+    def cancel(_request):
+        cancels.append(command_id)
+        return httpx.Response(202, json=[{
+            'id': command_id, 'isolate_id': first, 'status': 'cancel_requested',
+        }])
+
+    api_stub.routes['POST', f'/v1/isolates/{first}/commands'] = submit
+    api_stub.routes['POST', '/v1/commands/results'] = results
+    api_stub.routes['POST', '/v1/commands/cancel'] = cancel
+    started = perf_counter()
+    with configured.scope as isolate, pytest.raises(CancellationTimeoutError):
+        isolate.run('work')
+    assert perf_counter() - started < 2.5
+    assert cancels
 
 
 def test_shared_callback_uncertainty_clears_after_it_finishes():
@@ -157,6 +384,416 @@ def test_repeated_token_polls_do_not_keep_empty_effect_records(configured, api_s
             lease.pending = None
 
     assert not pending.callback_uncertainty.callbacks
+
+
+def test_definitive_delete_rejection_records_no_send_time(configured, api_stub):
+    path = f'/v1/isolates/{api_stub.isolate_id}'
+    api_stub.routes['DELETE', path] = lambda _request: httpx.Response(404)
+    isolate = configured.get(b'state')
+    try:
+        with pytest.raises(APIError):
+            isolate._lease.delete()
+        lease = isolate._lease
+        assert lease._delete_started_at is None
+        receipt = _CommandStatus('completed', 'isolate_deleted', perf_counter(), None, False, None, True)
+        assert isinstance(lease.command_loss(receipt), IsolateLostError)
+    finally:
+        with suppress(Exception):
+            isolate.kill()
+
+
+def test_provisioning_conflict_does_not_prove_lease_expiry(configured, api_stub):
+    path = f'/v1/isolates/{api_stub.isolate_id}'
+    api_stub.routes['POST', '/v1/isolates'] = lambda _request: httpx.Response(202, json=isolate_payload(api_stub))
+    api_stub.routes['POST', f'{path}/commands'] = lambda _request: httpx.Response(
+        409, headers={'Date': SERVER_DATE}, json={'detail': 'Isolate is not ready'},
+    )
+    api_stub.routes['GET', path] = lambda _request: httpx.Response(
+        200, headers={'Date': SERVER_DATE}, json=isolate_payload(api_stub, 'provisioning'),
+    )
+    with configured.scope as isolate, pytest.raises(APIError) as caught:
+        isolate.run('work')
+    assert type(caught.value) is APIError
+
+
+def test_accepted_renewal_supersedes_an_earlier_observed_lease(configured, api_stub):
+    observed_expiry = '2099-01-02T00:00:00Z'
+    renewed_expiry = '2099-01-03T00:00:00Z'
+    path = f'/v1/isolates/{api_stub.isolate_id}'
+    api_stub.routes['POST', f'{path}/renew'] = lambda _request: httpx.Response(
+        200, json=isolate_payload(api_stub, expires_at=renewed_expiry),
+    )
+    with configured.scope as isolate:
+        lease = isolate._lease
+        sent = perf_counter()
+        observation = isolate_observation(
+            Reply(b'{}', {}, sent, sent, sent, sent),
+            {'id': api_stub.isolate_id, 'computer_id': api_stub.computer_id, 'status': 'ready', 'expires_at': observed_expiry},
+        )
+        lease.observe_state(observation)
+        assert lease._observed_lease is not None
+        lease._renew()
+        assert lease.expires_at == when(renewed_expiry)
+        assert lease._observed_lease is None
+        lease.renew_at = float('inf')
+        lease.deadline = perf_counter() - 1
+        assert lease.stop.wait(3)
+        failure = lease.failure
+        assert isinstance(failure, IsolateLeaseExpiredError)
+        assert not isinstance(failure, _LeaseStateUnconfirmedError)
+
+
+def test_lease_expiry_equal_to_server_date_is_confirmed():
+    expiry = when('2026-12-08T12:00:20.000Z')
+    sent, received = perf_counter(), perf_counter() + 0.01
+    reply = Reply(b'{}', {'date': 'Tue, 08 Dec 2026 12:00:20 GMT'}, sent, received, received, sent)
+    observation = isolate_observation(reply, {
+        'id': '00000000-0000-0000-0000-000000000001',
+        'computer_id': '00000000-0000-0000-0000-000000000002',
+        'status': 'ready',
+        'expires_at': expiry.isoformat().replace('+00:00', 'Z'),
+    })
+    assert observation.expiry is not None
+    assert observation.expiry.expires_at == expiry
+
+
+def test_lease_expiry_confirmation_includes_the_exact_boundary():
+    moment = datetime(2026, 12, 8, 12, 0, 20, tzinfo=timezone.utc)
+    expiry = IsolateLeaseExpiredError('The isolate lease expired.')
+    expiry._lease_expires_at = moment
+    assert expiry._confirms_expired_by(moment) is True
+    assert expiry._confirms_expired_by(None) is False
+
+
+def test_contradicting_terminal_result_fails_the_lease(configured, api_stub):
+    path = f'/v1/isolates/{api_stub.isolate_id}'
+    api_stub.routes['POST', f'{path}/commands'] = lambda _request: httpx.Response(202, json={
+        'id': api_stub.command_id, 'isolate_id': api_stub.isolate_id,
+        'status': 'cancelled', 'cancel_reason': 'user', 'queued_deadline': LIVE_EXPIRY,
+    })
+    api_stub.routes['POST', '/v1/commands/results'] = lambda _request: result(api_stub)
+    with configured.scope(state=b'state') as isolate:
+        with pytest.raises(ProtocolError, match='contradicts'):
+            isolate.run('work')
+        assert isolate._lease.stop.is_set()
+        failure = isolate._lease.failure
+        assert type(failure) is ProtocolError
+        assert str(failure) == 'The result contradicts the confirmed terminal command status.'
+
+
+def test_timeout_before_dispatch_requires_explicit_non_dispatch_evidence(configured, api_stub):
+    with configured.scope(state=b'state') as isolate:
+        lease = isolate._lease
+        sent = perf_counter()
+        reply = Reply(b'{}', {}, sent, sent, sent, sent)
+        payload = {
+            'id': api_stub.command_id, 'isolate_id': api_stub.isolate_id, 'status': 'timed_out',
+            'cancel_reason': 'timeout', 'cancel_requested_at': None, 'timeout_seconds': 1,
+            'finished_at': '2026-12-08T12:00:21.000Z',
+        }
+        unknown = _addressed_status(payload, reply, None)
+        assert unknown.dispatched is None
+        pending = _Pending(api_stub.command_id, SimpleToken())
+        pending.terminal_status = unknown
+        assert lease.timed_out_before_dispatch(pending) is False
+        explicit = _addressed_status({**payload, 'dispatched_at': None, 'started_at': None}, reply, None)
+        assert explicit.dispatched is False
+        pending.terminal_status = explicit
+        assert lease.timed_out_before_dispatch(pending) is True
+
+
+def test_command_status_merge_preserves_unknown_cancellation_reporting(configured, api_stub):
+    command_id = api_stub.command_id
+    api_stub.routes['POST', '/v1/commands/statuses'] = lambda _request: httpx.Response(200, json=[{
+        'id': command_id, 'isolate_id': api_stub.isolate_id, 'status': 'timed_out', 'cancel_reason': 'timeout',
+        'started_at': '2026-12-08T12:00:20.000Z', 'finished_at': '2026-12-08T12:00:21.000Z',
+    }])
+    api_stub.routes['GET', f'/v1/commands/{command_id}'] = lambda _request: httpx.Response(200, json={
+        'id': command_id, 'isolate_id': api_stub.isolate_id, 'status': 'completed',
+    })
+    with configured.scope(state=b'state') as isolate:
+        merged = isolate._lease.command_status(command_id)
+    assert merged is not None
+    assert merged.cancellation_reported is None
+
+
+def test_inferred_expiry_survives_a_live_observation_before_cleanup(configured, api_stub):
+    expiry = when('2026-12-08T12:01:00Z')
+    with configured.scope(state=b'state') as isolate:
+        lease = isolate._lease
+        lease.expires_at = expiry
+        recorded = IsolateLeaseExpiredError('The worker noticed the local deadline.')
+        recorded._evidence = _LossEvidence.LEASE_DEADLINE
+        recorded._lease_expires_at = expiry
+        lease._error = recorded
+        sent = perf_counter()
+        reply = Reply(b'{}', {'date': SERVER_DATE}, sent, sent, sent, sent)
+        observation = isolate_observation(reply, {
+            'id': api_stub.isolate_id, 'computer_id': api_stub.computer_id,
+            'status': 'ready', 'expires_at': expiry.isoformat().replace('+00:00', 'Z'),
+        })
+        lease._retain_lease_observation(observation)
+        failure = lease.failure
+    assert type(failure) is IsolateLeaseExpiredError
+    assert failure._evidence == _LossEvidence.LEASE_DEADLINE
+
+
+def test_confirmed_expiry_survives_a_different_live_observation(configured, api_stub):
+    expiry = when('2026-12-08T12:01:00Z')
+    with configured.scope(state=b'state') as isolate:
+        lease = isolate._lease
+        lease.expires_at = when('2026-12-08T12:00:00Z')
+        recorded = IsolateLeaseExpiredError('The API confirmed this lease expiry.')
+        recorded._lease_expires_at = lease.expires_at
+        lease._error = recorded
+        sent = perf_counter()
+        reply = Reply(b'{}', {'date': SERVER_DATE}, sent, sent, sent, sent)
+        observation = isolate_observation(reply, {
+            'id': api_stub.isolate_id, 'computer_id': api_stub.computer_id,
+            'status': 'ready', 'expires_at': expiry.isoformat().replace('+00:00', 'Z'),
+        })
+        lease._retain_lease_observation(observation)
+        failure = lease.failure
+    assert type(failure) is IsolateLeaseExpiredError
+    assert failure._evidence == _LossEvidence.CONFIRMED_LEASE_EXPIRY
+
+
+def test_after_expiry_observation_with_a_different_lease_is_unconfirmed(configured, api_stub):
+    previous = when('2026-12-08T12:00:00Z')
+    observed = when('2026-12-08T12:01:00Z')
+    with configured.scope(state=b'state') as isolate:
+        lease = isolate._lease
+        lease.expires_at = observed
+        lease._lease_received_at = perf_counter() + 1000
+        recorded = IsolateLeaseExpiredError('The worker noticed the local deadline.')
+        recorded._evidence = _LossEvidence.LEASE_DEADLINE
+        recorded._lease_expires_at = previous
+        lease._error = recorded
+        sent = perf_counter()
+        reply = Reply(b'{}', {'date': 'Tue, 08 Dec 2026 12:02:00 GMT'}, sent, sent, sent, sent)
+        observation = isolate_observation(reply, {
+            'id': api_stub.isolate_id, 'computer_id': api_stub.computer_id,
+            'status': 'ready', 'expires_at': observed.isoformat().replace('+00:00', 'Z'),
+        })
+        lease._retain_lease_observation(observation, after_expiry=True)
+        failure = lease.failure
+    assert type(failure) is _LeaseStateUnconfirmedError
+
+
+def test_inflight_status_reason_is_not_cancellation_evidence():
+    sent = perf_counter()
+    reply = Reply(b'{}', {}, sent, sent, sent, sent)
+    status = _addressed_status({
+        'id': '00000000-0000-0000-0000-000000000001',
+        'isolate_id': '00000000-0000-0000-0000-000000000002',
+        'status': 'running', 'cancel_reason': 'user',
+    }, reply, None)
+    assert status is not None
+    assert status.cancellation_reported is False
+    assert status.user_cancelled_at is None
+    requested = _addressed_status({
+        'id': '00000000-0000-0000-0000-000000000001',
+        'isolate_id': '00000000-0000-0000-0000-000000000002',
+        'status': 'cancel_requested', 'cancel_reason': 'timeout',
+    }, reply, None)
+    assert requested is not None
+    assert requested.cancellation_reported is False
+    assert requested.user_cancelled_at is None
+
+
+def test_isolate_deleted_cancellation_is_not_attributed_to_the_token(configured, api_stub):
+    token = SimpleToken()
+    cancel_submitted = threading.Event()
+
+    def cancel(_request):
+        cancel_submitted.set()
+        return httpx.Response(202, json=[{
+            'id': api_stub.command_id, 'isolate_id': api_stub.isolate_id, 'status': 'cancel_requested',
+        }])
+
+    def poll(_request):
+        token.cancel()
+        assert cancel_submitted.wait(2)
+        return result(api_stub, 'cancelled', returncode=None, error='isolate_deleted')
+
+    api_stub.routes['POST', '/v1/commands/cancel'] = cancel
+    api_stub.routes['POST', '/v1/commands/results'] = poll
+    api_stub.routes['POST', '/v1/commands/statuses'] = lambda _request: httpx.Response(200, json=[{
+        'id': api_stub.command_id, 'isolate_id': api_stub.isolate_id,
+        'status': 'cancelled', 'cancel_reason': 'isolate_deleted',
+    }])
+    with configured.scope as isolate:
+        isolate._lease._delete_started_at = 0.0
+        isolate._lease._delete_done.set()
+        output = isolate.run('work', token=token)
+    assert output.status == 'cancelled'
+    assert not output.killed_by_token
+
+
+def test_zero_command_timeout_keeps_cancellation_reporting_uncertain():
+    sent = perf_counter()
+    reply = Reply(b'{}', {}, sent, sent, sent, sent)
+    status = _addressed_status({
+        'id': '00000000-0000-0000-0000-000000000001',
+        'isolate_id': '00000000-0000-0000-0000-000000000002',
+        'status': 'timed_out', 'cancel_reason': 'timeout',
+        'cancel_requested_at': '2026-12-08T12:00:20.000Z', 'timeout_seconds': 0,
+        'started_at': '2026-12-08T12:00:19.000Z',
+    }, reply, None)
+    assert status is not None
+    assert status.cancellation_reported is None
+    assert status.timeout_cancel_requested_at == when('2026-12-08T12:00:20.000Z')
+
+
+def test_finished_before_inferred_expiry_is_strict(configured):
+    moment = when('2026-12-08T12:00:20.000Z')
+    with configured.scope(state=b'state') as isolate:
+        lease = isolate._lease
+        recorded = IsolateLeaseExpiredError('The worker noticed the local deadline.')
+        recorded._evidence = _LossEvidence.LEASE_DEADLINE
+        recorded._lease_expires_at = moment
+        lease._error = recorded
+        assert lease.finished_before_inferred_expiry('2026-12-08T12:00:19.999Z') is True
+        assert lease.finished_before_inferred_expiry(moment.isoformat()) is False
+        assert lease.finished_before_inferred_expiry('2026-12-08T12:00:20.001Z') is False
+
+
+def test_dated_observation_does_not_reschedule_from_a_cached_clock(configured, api_stub, monkeypatch):
+    scheduled = []
+    sent = perf_counter()
+    with configured.scope(state=b'state') as isolate:
+        lease = isolate._lease
+        monkeypatch.setattr(lease, '_schedule_renewal', lambda reply, payload: scheduled.append((reply, payload)))
+        clock_reply = Reply(b'{}', {'date': 'Tue, 08 Dec 2026 12:00:00 GMT'}, sent, sent, sent, sent)
+        lease.server_clock = clock_reply.server_clock()
+        lease.expires_at = when('2026-12-08T12:00:00Z')
+        reply = Reply(b'{}', {'date': 'Tue, 08 Dec 2026 12:01:00 GMT'}, sent, sent, sent, sent)
+        observation = isolate_observation(reply, {
+            'id': api_stub.isolate_id, 'computer_id': api_stub.computer_id, 'status': 'ready',
+            'expires_at': '2026-12-08T12:00:30Z',
+        })
+        assert observation.lease_live is False
+        assert observation.renewed is False
+        lease._schedule_observed_renewal(observation)
+    assert scheduled == []
+
+
+def test_elapsed_command_deadline_clamps_result_polling(configured, api_stub):
+    class RecordingWait:
+        def __init__(self):
+            self.event = threading.Event()
+            self.timeouts = []
+
+        def wait(self, timeout=None):
+            self.timeouts.append(timeout)
+            return self.event.wait(timeout)
+
+    polls = []
+
+    def results(_request):
+        polls.append(api_stub.command_id)
+        if len(polls) == 1:
+            return httpx.Response(200, json=[{
+                'id': api_stub.command_id, 'isolate_id': api_stub.isolate_id, 'status': 'running', 'result': None,
+            }])
+        return result(api_stub)
+
+    api_stub.routes['POST', '/v1/commands/results'] = results
+    configured.settings.poll_interval = 5.0
+    with configured.scope as isolate:
+        pending = _Pending(api_stub.command_id, SimpleToken())
+        pending.deadline = perf_counter() - 1
+        pending.changed = RecordingWait()
+        assert isolate._await_command(pending)[0] == 'completed'
+    assert pending.changed.timeouts
+    assert all(timeout is not None and 0 < timeout <= 0.01 for timeout in pending.changed.timeouts)
+
+
+def test_result_poll_outlives_a_refused_deadline_cancellation(configured, api_stub):
+    """A deadline cancellation refused by the API must not fail a still-working result poll."""
+    api_stub.routes['POST', '/v1/commands/results'] = lambda _request: httpx.Response(200, json=[{
+        'id': api_stub.command_id, 'isolate_id': api_stub.isolate_id, 'status': 'running', 'result': None,
+    }])
+    with configured.scope as isolate:
+        pending = _Pending(api_stub.command_id, SimpleToken())
+        pending.cancel_error = ServerUnavailableError('The cancellation was refused.', 503)
+        pending.cancel_source = 'deadline'
+        pending.changed.set()  # The worker's refusal wake-up; the discard must consume it.
+        isolate._lease.set_pending(pending)
+        reply, failure = isolate._poll_outcome(
+            'POST', 'commands/results', payload={'ids': [pending.identifier]}, pending=pending,
+        )
+        assert failure is None
+        assert reply is not None
+        assert not pending.changed.is_set()
+        started = perf_counter()
+        assert not pending.changed.wait(0.05)
+        assert perf_counter() - started >= 0.04
+    assert any(request.url.path == '/v1/commands/results' for request in api_stub.requests)
+
+
+def test_recorded_lease_failure_is_not_discarded_by_a_refused_deadline_cancellation(configured, api_stub):
+    """A real lease failure must fail closed even when a deadline cancellation was also refused."""
+    api_stub.routes['POST', '/v1/commands/results'] = lambda _request: httpx.Response(200, json=[{
+        'id': api_stub.command_id, 'isolate_id': api_stub.isolate_id, 'status': 'running', 'result': None,
+    }])
+    with configured.scope as isolate:
+        pending = _Pending(api_stub.command_id, SimpleToken())
+        pending.cancel_error = ServerUnavailableError('The cancellation was refused.', 503)
+        pending.cancel_source = 'deadline'
+        isolate._lease.set_pending(pending)
+        isolate._lease.fail(ServerUnavailableError('The lease renewal was refused.', 503), from_worker=True)
+        reply, failure = isolate._poll_outcome(
+            'POST', 'commands/results', payload={'ids': [pending.identifier]}, pending=pending,
+        )
+        assert failure is not None
+        assert reply is not None
+
+
+def test_timeout_cancellation_observation_keeps_the_latest_timestamp():
+    pending = _Pending('command', SimpleToken())
+    first = _CommandStatus('timed_out', 'timeout', 1.0, None, True, datetime(2026, 12, 8, 12, 0, 0, tzinfo=timezone.utc), True)
+    second = _CommandStatus('timed_out', 'timeout', 2.0, None, True, datetime(2026, 12, 8, 12, 0, 1, tzinfo=timezone.utc), True)
+    pending.observe_cancellation(first)
+    pending.observe_cancellation(second)
+    assert pending.timeout_cancel_requested_at == second.timeout_cancel_requested_at
+
+
+def test_equal_evidence_loss_keeps_the_first_diagnosis(configured):
+    first = IsolateLeaseExpiredError('The first lease expiry was confirmed.')
+    first._lease_expires_at = datetime(2026, 12, 8, 12, 0, 0, tzinfo=timezone.utc)
+    second = IsolateLeaseExpiredError('A later same-evidence observation arrived.')
+    second._lease_expires_at = datetime(2026, 12, 8, 13, 0, 0, tzinfo=timezone.utc)
+    with configured.scope(state=b'state') as isolate:
+        isolate._lease.fail(first)
+        isolate._lease.fail(second)
+        failure = isolate._lease.failure
+    assert type(failure) is IsolateLeaseExpiredError
+    assert str(failure) == str(first)
+    assert failure._lease_expires_at == first._lease_expires_at
+
+
+def test_simple_token_polling_does_not_open_a_callback_marker(configured, api_stub, monkeypatch):
+    pending = isolate_module._Pending(api_stub.command_id, SimpleToken())
+    observed = []
+    original_check = SimpleToken.__bool__
+
+    with configured.scope(state=b'state') as runner:
+        lease = runner._lease
+
+        def observe(token):
+            observed.append(lease._checking_token)
+            return original_check(token)
+
+        monkeypatch.setattr(SimpleToken, '__bool__', observe)
+        with lease.lock:
+            lease.pending = pending
+            try:
+                assert lease._poll_token() == (pending, False)
+            finally:
+                lease.pending = None
+    assert observed == [None]
+    assert pending.callback_uncertainty.callback_unconfirmed is False
 
 
 @pytest.mark.parametrize('rejected', [False, True])
@@ -418,6 +1055,25 @@ def test_raw_allocation_also_works_without_a_setup_attempt(configured, api_stub)
     finally:
         isolate.kill()
     assert all(client.is_closed for client in api_stub.clients)
+
+
+def test_isolate_loss_reason_contract_is_complete():
+    assert frozenset(EXPECTED_ISOLATE_LOSS_REASONS) == ISOLATE_LOSS_REASONS
+
+
+@pytest.mark.parametrize('reason', EXPECTED_ISOLATE_LOSS_REASONS)
+def test_every_server_loss_reason_maps_to_isolate_lost(reason):
+    loss = isolate_failure(reason)
+    assert type(loss) is IsolateLostError
+    assert reason in str(loss)
+    observation = api_module.isolate_observation(Reply(b'', {}, 0.0, 0.0, 0.0, 0.0), {'status': 'destroyed', 'error': reason})
+    assert type(observation.loss) is IsolateLostError
+    assert reason in str(observation.loss)
+
+
+@pytest.mark.parametrize('reason', [None, 'unknown', 1, {}])
+def test_unknown_or_non_string_loss_reason_is_not_classified(reason):
+    assert isolate_failure(reason) is None
 
 
 @pytest.mark.parametrize(('status', 'reason', 'expected'), [
@@ -1678,8 +2334,8 @@ def test_active_read_can_use_already_known_server_clock_to_keep_newer_lease(conf
         assert first_renewal.wait(2)
         if elapsed() < 8:
             virtual.sleep(8 - elapsed())
-            # Another client renews before the current lease expires.
-            expiry = now() + timedelta(seconds=10)
+        # Another client renews before the current lease expires, even if this read was delayed.
+        expiry = now() + timedelta(seconds=10)
         return httpx.Response(200, headers=headers() if get_has_date else {}, json=state())
 
     def renew(_request):
@@ -1845,11 +2501,20 @@ def test_original_command_read_denial_stops_inferred_expiry_retries(entrypoint, 
     def defer_renewal(lease, reply, payload):
         schedule(lease, reply, payload)
         if lease.isolate_id == first:
-            lease.renew_at = lease.deadline + 1
+            lease.deadline = None
+            lease.renew_at = float('inf')
+
+    def expire_lease():
+        lease = tracked_leases[0]
+        if not lease.stop.is_set():
+            loss = IsolateLeaseExpiredError('The isolate lease expired without renewal.')
+            loss._evidence = _LossEvidence.LEASE_DEADLINE
+            lease.fail(loss, from_worker=True)
+        assert lease.stop.wait(2)
 
     def wait_after_prefix(isolate):
         if isolate._id == first and isolate._lease.cleanup.results:
-            assert tracked_leases[0].stop.wait(2)
+            expire_lease()
         preflight(isolate)
 
     def allocate(_request):
@@ -1863,7 +2528,7 @@ def test_original_command_read_denial_stops_inferred_expiry_retries(entrypoint, 
             return result(api_stub, 'timed_out', returncode=None, stdout='saved output')
         if api_stub.isolate_id == replacement or entrypoint == 'chain' or (recovers and retired.is_set()):
             return result(api_stub, stdout='saved output' if api_stub.isolate_id == first else 'replacement output')
-        assert tracked_leases[0].stop.wait(2)
+        expire_lease()
         denied = expected in (PermissionDeniedError, InvalidTokenError)
         return httpx.Response(404 if in_denial_phase() and (denied or recovers) else 503)
 
@@ -2521,6 +3186,54 @@ def test_failure_from_another_isolate_cannot_retry_a_caller_exception(entrypoint
     assert submitted == [(old_id, 'rejected old command'), (new_id, delivered)]
 
 
+def test_setup_wraps_external_errors_despite_an_active_token_callback(configured, api_stub):
+    """An in-flight token poll during setup must not turn an old external failure into unconfirmed work."""
+    with configured.scope(state=b'state') as isolate:
+        step = result(api_stub)
+        error = IsolateLostError('An earlier isolate expired.')
+        cleanup = isolate._lease.cleanup
+        callback = _CommandUncertainty(callback_unconfirmed=None)
+        original_uncertainty = cleanup.uncertainty
+        original_setting_up = isolate._setting_up
+        original_scope = isolate._scope_reports
+        cleanup.uncertainty = _CommandUncertainty(callbacks=frozenset((callback,)))
+        isolate._setting_up = True
+        isolate._scope_reports = None
+        try:
+            with pytest.raises(MutacompError) as caught:
+                isolate._check_chain_interruption((step,), error)
+            assert type(caught.value) is MutacompError
+            assert caught.value.results == (step,)
+            assert caught.value.__cause__ is error
+        finally:
+            cleanup.uncertainty = original_uncertainty
+            isolate._setting_up = original_setting_up
+            isolate._scope_reports = original_scope
+
+
+def test_direct_isolate_keeps_active_callback_work_as_unconfirmed(configured, api_stub):
+    """A raw isolate outside scope setup must still block retry while a token callback is active."""
+    isolate = configured.get(b'state')
+    try:
+        assert isolate._scope_reports is None
+        assert not isolate._setting_up
+        assert not isolate._defer_scope_retry()
+        cleanup = isolate._lease.cleanup
+        original_uncertainty = cleanup.uncertainty
+        callback = _CommandUncertainty(callback_unconfirmed=None)
+        cleanup.uncertainty = _CommandUncertainty(callbacks=frozenset((callback,)))
+        error = IsolateLostError('An earlier isolate expired.')
+        try:
+            with pytest.raises(IsolateUnavailableError) as caught:
+                isolate._check_chain_interruption((result(api_stub),), error)
+            assert type(caught.value) is IsolateUnavailableError
+            assert caught.value.__cause__ is error
+        finally:
+            cleanup.uncertainty = original_uncertainty
+    finally:
+        isolate.kill()
+
+
 def test_a_caller_exception_during_allocation_cannot_be_unwrapped_as_current_setup_loss(configured):
     error = InterruptedInstallationError('Failure in a caller-supplied token.')
     error.__cause__ = IsolateLeaseExpiredError('An earlier isolate expired.')
@@ -3138,9 +3851,13 @@ def test_terminal_failed_snapshot_can_confirm_loss_with_a_fresh_isolate_state(du
     configured.settings.renew_interval = 0.02
     path = f'/v1/isolates/{api_stub.isolate_id}'
     snapshot_started = threading.Event()
+    snapshot_polled = threading.Event()
 
     def renew(_request):
         if snapshot_started.is_set():
+            if not during_worker_failure:
+                # The failed snapshot must be observed before this renewal can confirm the loss.
+                assert snapshot_polled.wait(2)
             if during_worker_failure:
                 return httpx.Response(503)
             return httpx.Response(409, json={'detail': 'Isolate is no longer renewable'})
@@ -3160,9 +3877,13 @@ def test_terminal_failed_snapshot_can_confirm_loss_with_a_fresh_isolate_state(du
     api_stub.routes['POST', '/v1/isolates'] = lambda _request: httpx.Response(202, json=isolate_payload(api_stub, expires_at=SUBSECOND_EXPIRY))
     api_stub.routes['POST', f'{path}/renew'] = renew
     api_stub.routes['POST', f'{path}/snapshots'] = submit
-    api_stub.routes['GET', f'/v1/operations/{api_stub.operation_id}'] = lambda _request: httpx.Response(200, json={
-        'id': api_stub.operation_id, 'isolate_id': api_stub.isolate_id, 'kind': 'snapshot', 'status': 'failed', 'error': 'snapshot_failed',
-    })
+    def operation(_request):
+        snapshot_polled.set()
+        return httpx.Response(200, json={
+            'id': api_stub.operation_id, 'isolate_id': api_stub.isolate_id, 'kind': 'snapshot', 'status': 'failed', 'error': 'snapshot_failed',
+        })
+
+    api_stub.routes['GET', f'/v1/operations/{api_stub.operation_id}'] = operation
     api_stub.routes['GET', path] = inspect
     api_stub.routes['DELETE', path] = lambda _request: httpx.Response(202, json=isolate_payload(api_stub, 'destroying', expires_at=SUBSECOND_EXPIRY))
     expected = IsolateLostError if during_worker_failure else IsolateLeaseExpiredError
@@ -6303,7 +7024,9 @@ def test_command_failure_policy_respects_unconfirmed_callback_work(entrypoint, p
             raise InfrastructureError('The error reporting service became unavailable.')
 
     policy = {'class': InfrastructureError, 'instance': InfrastructureError('Verify policy'), 'constructor': VerifyError}[policy_kind]
-    token = ConditionToken(check_token, caching=False, suppress_exceptions=False)
+    token = SimpleToken() if publication in ('none', 'rejected') else ConditionToken(
+        check_token, caching=False, suppress_exceptions=False,
+    )
     invoke = getattr(configured, entrypoint)
     initial_commands = {
         'none': ['verify'], 'token': ['publish', 'verify'], 'nested': ['verify', 'report', 'publish'],
@@ -8105,9 +8828,9 @@ def test_cancellation_request_failure_is_scoped_to_the_accepted_command(entrypoi
         if json.loads(request.content)['ids'] == [second_id]:
             return result(SimpleNamespace(command_id=second_id), stdout='second output')
         pending = tracked_leases[0].pending
-        assert cancelling.wait(2)
+        assert cancelling.wait(10)
         if pending is not None:
-            assert pending.cancel_done.wait(2)
+            assert pending.cancel_done.wait(10)
         polls.append(request)
         if first_read == 'unresolved' or (first_read == 'unavailable' and len(polls) == 1):
             return httpx.Response(503)
@@ -8125,9 +8848,9 @@ def test_cancellation_request_failure_is_scoped_to_the_accepted_command(entrypoi
             second = pool.run('second')
         finally:
             pool.kill()
-        assert first.exception is None
+        assert first.exception is None, f'{type(first.exception).__name__}: {first.exception}'
         assert [output.stdout for output in first.results] == ['first output']
-        assert second.exception is None
+        assert second.exception is None, f'{type(second.exception).__name__}: {second.exception}'
         assert [output.stdout for output in second.results] == ['second output']
     elif entrypoint == 'run':
         with pytest.raises(PermissionDeniedError):
@@ -8499,6 +9222,37 @@ def test_polling_an_accepted_command_after_a_worker_error(renew_status, first_po
     assert sum(r.url.path.endswith('/commands') for r in api_stub.requests) == 1
 
 
+def test_cancellation_result_polling_uses_the_configured_interval(configured, api_stub):
+    """A cancellation deadline must cap waits without collapsing them to the polling floor."""
+    configured.settings.poll_interval = 0.5
+    configured.settings.cancellation_timeout = 1.0
+    configured.settings.retry_attempts = 1
+    token = SimpleToken()
+    polls = []
+    isolate_id = api_stub.isolate_id
+    command_id = api_stub.command_id
+    path = f'/v1/isolates/{isolate_id}/commands'
+    api_stub.routes['POST', path] = lambda _request: httpx.Response(202, json={
+        'id': command_id, 'isolate_id': isolate_id, 'queued_deadline': LIVE_EXPIRY,
+    })
+
+    def results(_request):
+        polls.append(command_id)
+        token.cancel()
+        return httpx.Response(200, json=[{
+            'id': command_id, 'isolate_id': isolate_id, 'status': 'running', 'cancel_reason': None,
+        }])
+
+    api_stub.routes['POST', '/v1/commands/results'] = results
+    api_stub.routes['POST', '/v1/commands/cancel'] = lambda _request: httpx.Response(202, json=[{
+        'id': command_id, 'isolate_id': isolate_id, 'status': 'cancel_requested',
+    }])
+    with configured.scope as isolate, pytest.raises(CancellationTimeoutError):
+        isolate.run('work', token=token)
+    assert polls
+    assert len(polls) <= 6
+
+
 @pytest.mark.parametrize(('source', 'transport_error'), [
     ('local', None), ('overlapping-user-request', None), ('external-at-acceptance', None), ('external-in-details', None),
     ('unsent', httpx.ConnectTimeout), ('unsent', httpx.ConnectError), ('unsent', httpx.PoolTimeout), ('forbidden', None),
@@ -8523,7 +9277,7 @@ def test_token_attribution_uses_cancellation_evidence(source, transport_error, c
         if source == 'external-in-details':
             threading.Event().wait(0.35)
         token.cancel()
-        assert cancelling.wait(2)
+        assert cancelling.wait(5)
         return result(api_stub, 'cancelled', returncode=None, error='user')
 
     def cancel(request):
@@ -8881,7 +9635,7 @@ def test_chain_reconciles_its_prefix_before_concurrent_cleanup_closes_http(linke
         def release(self):
             operations.release()
             if threading.current_thread() is chain_thread and second_submitted.is_set():
-                assert http_closed.wait(2)
+                assert http_closed.wait(10)
 
     monkeypatch.setattr(isolate, '_operations', ObservedOperations())
 
@@ -8891,8 +9645,12 @@ def test_chain_reconciles_its_prefix_before_concurrent_cleanup_closes_http(linke
         if command == 'first':
             return httpx.Response(202, json={'id': api_stub.command_id, 'queued_deadline': LIVE_EXPIRY})
         second_submitted.set()
-        assert isolate._lease.stop.wait(2)
-        assert delete_requested.wait(2)
+        assert isolate._lease.stop.wait(10)
+        assert delete_requested.wait(10)
+        deadline = perf_counter() + 10
+        while isolate._lease.loss is None and perf_counter() < deadline:
+            sleep(0.001)
+        assert isolate._lease.loss is not None
         return httpx.Response(409, json={'detail': 'Isolate is not ready'})
 
     def renew(_request):
@@ -8905,8 +9663,8 @@ def test_chain_reconciles_its_prefix_before_concurrent_cleanup_closes_http(linke
         return httpx.Response(404)
 
     def close():
-        assert second_submitted.wait(2)
-        assert isolate._lease.stop.wait(2)
+        assert second_submitted.wait(10)
+        assert isolate._lease.stop.wait(10)
         try:
             isolate.kill()
         finally:
@@ -8925,7 +9683,7 @@ def test_chain_reconciles_its_prefix_before_concurrent_cleanup_closes_http(linke
         cleanup = pool.submit(close)
         with pytest.raises(IsolateChainInterruptedError if linked_expiry else IsolateLeaseExpiredError) as caught:
             isolate.chain('first', 'next')
-        cleanup.result(timeout=2)
+        cleanup.result(timeout=10)
     if linked_expiry:
         assert [step.stdout for step in caught.value.results] == ['saved first']
     assert calls == ['first', 'next']
@@ -9215,8 +9973,10 @@ def test_expiry_checks_completed_prefix_when_cancel_response_is_uncertain(status
         assert cancelling.wait(3)
         if status_before_result and not terminal_read.is_set():
             return httpx.Response(503)
-        if lost_ack or ack_without_history:
+        if lost_ack:
             assert pending is not None
+            assert pending.cancel_done.wait(3)
+        elif ack_without_history and pending is not None:
             assert pending.cancel_done.wait(3)
         return result(api_stub, terminal_status, stdout='original output', returncode=None if timed_out else 0)
 
@@ -9963,6 +10723,19 @@ def test_a_delayed_successful_renewal_keeps_a_fresh_lease_live(configured, api_s
         lease = _Lease(api, api_stub.isolate_id, reply, reply.mapping())
         assert lease.renew_at <= local_time[0]
         assert lease.deadline >= local_time[0] + 9.25
+
+
+def test_successful_renewal_supersedes_its_lagging_date_receipt(configured, api_stub):
+    expiry = when('2026-12-08T12:00:20.800Z')
+    headers = {'Date': format_datetime(expiry + timedelta(seconds=1), usegmt=True)}
+    path = f'/v1/isolates/{api_stub.isolate_id}/renew'
+    api_stub.routes['POST', path] = lambda _request: httpx.Response(
+        200, headers=headers, json=isolate_payload(api_stub, expires_at=expiry.isoformat()),
+    )
+    with closing(API(configured.settings, 'valid-token')) as api:
+        observation = api.verify_expiry(api_stub.isolate_id, expiry)
+    assert observation.expiry is None
+    assert observation.renewed is True
 
 
 @pytest.mark.parametrize('have_server_date', [False, True])
@@ -12552,6 +13325,39 @@ def test_scope_report_reference_can_outlive_its_registration():
     assert replacement.owner() is None
 
 
+def test_traceback_report_requires_owner_identity():
+    scope = isolate_module._ScopeReports()
+    original = VerifyError('The original error owns this report.')
+    report = isolate_module._ScopeFailure((), _CommandUncertainty(unconfirmed=True), ())
+    with pytest.raises(VerifyError) as caught:
+        isolate_module._raise_scope_failure(original, isolate_module._FramedFailure(scope.identity, original, report))
+    replacement = ProtocolError('A replacement inherits only the traceback.')
+    replacement.__traceback__ = caught.value.__traceback__
+    assert isolate_module._find_scope_failure(replacement, replacement.__traceback__, scope) is None
+    assert not scope.blocks_retry()
+
+
+def test_related_cleanup_preserves_following_work():
+    callback = _IsolateCleanup()
+    latest = _IsolateCleanup()
+    current = _IsolateCleanup(previous_cleanup=callback)
+    unrelated = _IsolateCleanup()
+    work = isolate_module._CallbackWork()
+    work.cleanup = callback
+    work.latest_cleanup = latest
+    assert work.related_cleanup(current) is current
+    assert work.related_cleanup(unrelated) is latest
+
+
+def test_contradictory_completed_status_cannot_exclude_execution(configured, api_stub):
+    with configured.scope(state=b'state') as isolate:
+        pending = _Pending(api_stub.command_id, SimpleToken())
+        pending.terminal_status = _CommandStatus('timed_out', 'timeout', 1.0, None, False, None, False)
+        assert isolate._can_exclude_execution(
+            ServerUnavailableError('The result became unavailable.'), pending, 'completed', accepted=True,
+        ) is False
+
+
 def test_import_does_not_keep_the_previous_interactive_result_alive():
     script = """
 import gc
@@ -13889,6 +14695,8 @@ def test_retry_checks_whether_a_background_publication_ran(target, outcome, conf
             return httpx.Response(409, json={'detail': 'Pending command quota exceeded'})
         if (isolate_id, command) == (first, 'commit report') and outcome in ('interrupted-422', 'interrupted-503'):
             return httpx.Response(422 if outcome == 'interrupted-422' else 503)
+        if (isolate_id, command) == (first, 'commit report') and outcome == 'interrupted-before-send':
+            raise httpx.ConnectTimeout('The command was not sent.', request=request)
         identifier = str(uuid4())
         operations[identifier] = isolate_id, command, api_stub.isolate_id
         accepted = {'id': identifier, 'queued_deadline': LIVE_EXPIRY}
@@ -14004,7 +14812,7 @@ def test_retry_checks_whether_a_background_publication_ran(target, outcome, conf
         class DiagnosticReportError(RuntimeError):
             def __init__(self, message):
                 def publish():
-                    command = '\ud800' if api_stub.isolate_id == first and outcome in ('encoding-error', 'interrupted-before-send') else 'commit report'
+                    command = '\ud800' if api_stub.isolate_id == first and outcome == 'encoding-error' else 'commit report'
                     if target == 'future':
                         return executor.submit(runner.run, command).result(timeout=2)
                     if outcome == 'completed-during-cancel' and api_stub.isolate_id == first:

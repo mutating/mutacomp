@@ -17,6 +17,7 @@ dependencies = [
     'pristan>=0.0.24',
     'skelet>=0.0.21',
     'httpx>=0.27,<1',
+    'httpcore>=1,<2',
     'keyring>=24.3,<26',
     'pathspec>=0.12,<1',
     'semver>=3,<4',

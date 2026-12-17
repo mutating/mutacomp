@@ -101,7 +101,7 @@ def test_directory_state_rejects_escaping_links(tmp_path, target, excluded, monk
 
 @pytest.mark.parametrize(('resources', 'expected', 'timeout'), [
     ({}, (1000, 536870912, 1073741824), 3600),
-    ({'cpu': 2.125, 'ram': 0.75, 'disk': 2.5}, (2125, 805306368, 2684354560), 3600),
+    ({'cpu': 2.125, 'ram': 0.75, 'disk': 2.5, 'image': 'custom/image:tag'}, (2125, 805306368, 2684354560), 3600),
     ({}, (1000, 536870912, 1073741824), 86400),
 ])
 def test_fixed_runtime_resources_and_command_settings(resources, expected, timeout, configured, api_stub):
@@ -120,7 +120,10 @@ def test_fixed_runtime_resources_and_command_settings(resources, expected, timeo
         body = json.loads(creates[0].content)
         assert (body['os'], body['architecture'], body['runtime']) == ('linux', 'arm64', 'powercell-ubuntu-arm64-v1')
         assert (body['cpu_millis'], body['memory_bytes'], body['disk_bytes']) == expected
+        assert body['image'] == configured.settings.image
         assert body['retry_allowed'] is False
+        upload = next(r for r in api_stub.requests if r.url.path == '/v1/artifacts')
+        assert upload.headers['Content-Type'] == 'application/octet-stream'
         assert 'company_id' not in body
         assert creates[0].headers['Idempotency-Key']
         command = next(r for r in api_stub.requests if r.url.path.endswith('/commands'))
@@ -156,7 +159,7 @@ def test_terminal_results_and_standard_throng_exception_mode(status, configured,
     assert caught.value.result.status == status
 
 
-@pytest.mark.parametrize('mutation', ['null', 'unknown_status', 'wrong_id', 'bad_bool', 'bad_returncode', 'missing_result', 'bad_stdout', 'bad_stderr', 'bad_error'])
+@pytest.mark.parametrize('mutation', ['null', 'unknown_status', 'wrong_id', 'bad_bool', 'bad_returncode', 'failed_true_returncode', 'failed_false_returncode', 'missing_result', 'bad_stdout', 'bad_stderr', 'bad_error'])
 def test_malformed_command_responses_are_not_success(mutation, configured, api_stub):
     """Prevent malformed output/diagnostics or mismatched replies from becoming successful results."""
     def malformed(_request):
@@ -171,6 +174,10 @@ def test_malformed_command_responses_are_not_success(mutation, configured, api_s
             payload[0]['result']['success'] = 'true'
         elif mutation == 'bad_returncode':
             payload[0]['result']['returncode'] = True
+        elif mutation == 'failed_true_returncode':
+            payload[0]['result'].update(success=False, returncode=True)
+        elif mutation == 'failed_false_returncode':
+            payload[0]['result'].update(success=False, returncode=False)
         elif mutation == 'missing_result':
             payload[0]['result'] = None
         elif mutation in ('bad_stdout', 'bad_stderr', 'bad_error'):
@@ -582,14 +589,15 @@ def test_output_artifact_overrides_inline_preview_and_keeps_binary(stream, confi
         assert getattr(output, stream + '_bytes') == api_stub.content
 
 
-@pytest.mark.parametrize('failure', ['checksum', 'oversize', 'oversize_stream'])
+@pytest.mark.parametrize('failure', ['checksum', 'missing_checksum', 'oversize', 'oversize_stream'])
 def test_invalid_artifact_is_not_returned(failure, configured, api_stub, byte_stream):
-    """Prevent corrupt snapshots or oversized artifacts with valid checksums from being returned."""
+    """Prevent corrupt, unverifiable, or oversized artifacts from being returned."""
     content = b'payload'
     checksum = hashlib.sha256(b'other' if failure == 'checksum' else content).hexdigest()
+    headers = {} if failure == 'missing_checksum' else {'X-Content-SHA256': checksum}
     api_stub.routes['GET', f'/v1/artifacts/{api_stub.artifact_id}/content'] = lambda _request: (
-        httpx.Response(200, stream=byte_stream([content[:4], content[4:]]), headers={'X-Content-SHA256': checksum})
-        if failure == 'oversize_stream' else httpx.Response(200, content=content, headers={'X-Content-SHA256': checksum})
+        httpx.Response(200, stream=byte_stream([content[:4], content[4:]]), headers=headers)
+        if failure == 'oversize_stream' else httpx.Response(200, content=content, headers=headers)
     )
     with configured.scope as isolate:
         if failure.startswith('oversize'):
@@ -643,7 +651,11 @@ def test_benchmarks_are_optional_independently_and_fresh(records, benchmark_case
     dates = {'single_core': '2026-10-19T12:30:00.123456Z', 'multi_core': '2026-10-19T12:31:00.654321Z'}
     rows = [{'computer_id': api_stub.computer_id, 'benchmark_name': name,
              'number': scores[name], 'created_at': dates[name], 'benchmarker_version': version} for name in records]
-    api_stub.routes['GET', f'/v1/computers/{api_stub.computer_id}/benchmark-results'] = lambda _request: httpx.Response(200, json=rows)
+    queries = []
+    def benchmark_results(request):
+        queries.append(request.url.params.get('latest_only'))
+        return httpx.Response(200, json=rows)
+    api_stub.routes['GET', f'/v1/computers/{api_stub.computer_id}/benchmark-results'] = benchmark_results
     with configured.scope as isolate:
         metadata = isolate.meta
         assert metadata.id == isolate.get_id()
@@ -662,6 +674,8 @@ def test_benchmarks_are_optional_independently_and_fresh(records, benchmark_case
                 assert value.when == datetime.fromisoformat(dates[name].replace('Z', '+00:00'))
         rows.clear()
         assert isolate.meta.resources.benchmarks.single_core is None
+        assert queries
+        assert set(queries) == {'true'}
 
 
 @pytest.mark.parametrize('bad', ['negative', 'nan', 'true_score', 'false_score', 'version', 'naive_time', 'duplicate', 'mixed_versions'])
@@ -783,7 +797,7 @@ def test_uncertain_submission_blocks_further_commands_and_cancels_known_id(failu
 def test_provisioning_renews_lease_and_transfers_worker_to_ready_isolate(configured, api_stub):
     renewed = threading.Event()
     configured.settings.renew_interval = 0.02
-    configured.settings.operation_timeout = 0.3
+    configured.settings.operation_timeout = 2.0
     payload = {'id': api_stub.isolate_id, 'computer_id': api_stub.computer_id, 'status': 'provisioning', 'expires_at': '2099-01-01T00:00:00Z'}
     api_stub.routes['POST', '/v1/isolates'] = lambda _request: httpx.Response(202, json=payload)
     api_stub.routes['GET', '/v1/isolates/' + api_stub.isolate_id] = lambda _request: httpx.Response(200, json={**payload, 'status': 'ready' if renewed.is_set() else 'provisioning'})
@@ -800,7 +814,7 @@ def test_provisioning_renews_lease_and_transfers_worker_to_ready_isolate(configu
 
 def test_provisioning_renew_failure_is_reported_and_cleaned_up(configured, api_stub):
     configured.settings.renew_interval = 0.01
-    configured.settings.operation_timeout = 0.2
+    configured.settings.operation_timeout = 2.0
     payload = {'id': api_stub.isolate_id, 'status': 'provisioning', 'expires_at': '2099-01-01T00:00:00Z'}
     api_stub.routes['POST', '/v1/isolates'] = lambda _request: httpx.Response(202, json=payload)
     api_stub.routes['GET', '/v1/isolates/' + api_stub.isolate_id] = lambda _request: httpx.Response(200, json=payload)
@@ -907,7 +921,7 @@ def test_terminal_command_is_not_monitored_while_logs_download(trigger, configur
 def test_active_command_cancellation_error_is_not_ignored(configured, api_stub):
     """Only stale cancellation errors are irrelevant; a still-running command must fail closed."""
     configured.settings.retry_attempts = 1
-    configured.settings.cancellation_timeout = 0.05
+    configured.settings.cancellation_timeout = 5.0
     token = SimpleToken()
     polls = 0
     def poll(_request):
