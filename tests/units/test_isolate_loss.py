@@ -699,13 +699,14 @@ def test_elapsed_command_deadline_clamps_result_polling(configured, api_stub):
         return result(api_stub)
 
     api_stub.routes['POST', '/v1/commands/results'] = results
+    configured.settings.poll_interval = 5.0
     with configured.scope as isolate:
         pending = _Pending(api_stub.command_id, SimpleToken())
         pending.deadline = perf_counter() - 1
         pending.changed = RecordingWait()
         assert isolate._await_command(pending)[0] == 'completed'
     assert pending.changed.timeouts
-    assert all(timeout is not None and timeout > 0 for timeout in pending.changed.timeouts)
+    assert all(timeout is not None and 0 < timeout <= 0.01 for timeout in pending.changed.timeouts)
 
 
 def test_result_poll_outlives_a_refused_deadline_cancellation(configured, api_stub):
