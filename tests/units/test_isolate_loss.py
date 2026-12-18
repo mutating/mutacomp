@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import pickle
+import shlex
 import subprocess
 import sys
 import threading
@@ -71,6 +72,14 @@ from mutacomp.isolate import (
 )
 from mutacomp.protocol import ISOLATE_LOSS_REASONS, isolate_failure, when
 from tests.units.test_execution import result
+
+# Independent golden copy of the remote installation command. It is deliberately not imported from the plugin so a production change cannot silently update these expectations.
+PIP_INSTALL_PREFIX = 'python3 -m pip install --break-system-packages -- '
+
+
+def pip_install(package: str) -> str:
+    return PIP_INSTALL_PREFIX + shlex.quote(package)
+
 
 LIVE_EXPIRY = '2099-01-01T00:00:00Z'
 PAST_EXPIRY = '2000-01-01T00:00:00Z'
@@ -3174,7 +3183,7 @@ def test_failure_from_another_isolate_cannot_retry_a_caller_exception(entrypoint
         expected = InterruptedInstallationError if entrypoint == 'packages' else PreparationCommandFailedError
         with pytest.raises(expected) as failed:
             configured.run('work', token=token, state=b'state', infrastructure_retries=1)
-        delivered = 'python3 -m pip install -- first'
+        delivered = pip_install('first')
         setup_error = failed.value.__cause__
         if other_failure is APIError:
             assert setup_error is error
@@ -6814,7 +6823,7 @@ def test_snapshot_rejection_through_nested_chains_keeps_outer_results(entrypoint
         assert [step.stdout for step in caught.value.results] == ['first']
         assert not any(r.method == 'DELETE' for r in api_stub.requests)
     submitted = [json.loads(r.content)['command'] for r in api_stub.requests if r.url.path.endswith('/commands')]
-    assert submitted == ['first' if entrypoint == 'chain' else 'python3 -m pip install -- first']
+    assert submitted == ['first' if entrypoint == 'chain' else pip_install('first')]
 
 
 @pytest.mark.parametrize(('submission', 'followup', 'proof'), [
@@ -7635,7 +7644,7 @@ def test_nested_interruption_preserves_the_prefix_of_its_own_isolate(nested_work
     owner = threading.current_thread()
     first_finished = threading.Event()
     submissions = []
-    prefix = 'python3 -m pip install -- ' if nested_work == 'install' else ''
+    prefix = PIP_INSTALL_PREFIX if nested_work == 'install' else ''
     terminal_loss = failure == 'terminal-loss'
     expired = failure == 'lease-expired'
     expiry = '2026-12-08T12:01:00Z'
@@ -7888,7 +7897,7 @@ def test_consuming_a_background_error_preserves_its_original_results(operation, 
     owner = threading.current_thread()
     path = f'/v1/isolates/{api_stub.isolate_id}'
     submissions, background, original_results = [], [], []
-    prefix = 'python3 -m pip install -- ' if operation == 'install' else ''
+    prefix = PIP_INSTALL_PREFIX if operation == 'install' else ''
 
     def submit(request):
         command = json.loads(request.content)['command']
@@ -8244,7 +8253,7 @@ def test_retirement_does_not_wait_for_a_worker_callback_read(configured, api_stu
 def test_install_keeps_the_isolate_reserved_until_all_dependencies_are_ready(configured, api_stub):
     owner = threading.current_thread()
     first_finished, observer_finished = threading.Event(), threading.Event()
-    packages = ('python3 -m pip install -- first', 'python3 -m pip install -- second')
+    packages = (pip_install('first'), pip_install('second'))
     commands = []
 
     def submit(request):
@@ -9582,7 +9591,7 @@ def test_prefix_is_preserved_when_the_next_step_discovers_linked_expiry(entrypoi
     configured.settings.retry_attempts = 1
     path = f'/v1/isolates/{api_stub.isolate_id}'
     commands = []
-    prefix = 'python3 -m pip install -- ' if entrypoint == 'install' else ''
+    prefix = PIP_INSTALL_PREFIX if entrypoint == 'install' else ''
 
     def submit(request):
         command = json.loads(request.content)['command']
@@ -10093,7 +10102,7 @@ def test_terminal_setup_loss_keeps_all_results_without_replay(stage, entrypoint,
     elif entrypoint not in ('install', 'chain'):
         setattr(configured, stage, ['previous', 'current', 'next'])
     path = f'/v1/isolates/{api_stub.isolate_id}'
-    pip = 'python3 -m pip install -- '
+    pip = PIP_INSTALL_PREFIX
     previous = 'previous' if stage == 'prepare' else pip + 'previous'
     current = pip + 'current' if stage == 'packages' else 'current'
     terminal = 'isolate_failed' if reason == 'agent_lease_expired' else 'completed'
@@ -10189,7 +10198,7 @@ def test_linked_expiry_preserves_setup_results_across_phases(next_phase, configu
     interruption = caught.value.__cause__ if next_phase == 'prepare' else caught.value
     assert isinstance(interruption, IsolateChainInterruptedError)
     assert [output.stdout for output in interruption.results] == ['installed package']
-    assert commands == ['python3 -m pip install -- setup', next_phase]
+    assert commands == [pip_install('setup'), next_phase]
     assert len(tracked_leases) == 1
 
 
@@ -10319,7 +10328,7 @@ def test_setup_handoff_preserves_the_last_result_when_cleanup_confirms_loss(stag
     assert probes == [False, True]
     assert isinstance(tracked_leases[0].loss, IsolateLostError)
     assert [json.loads(r.content)['command'] for r in api_stub.requests if r.url.path.endswith('/commands')] == [
-        'python3 -m pip install -- setup' if stage == 'packages' else 'setup',
+        pip_install('setup') if stage == 'packages' else 'setup',
     ]
 
 
@@ -10360,8 +10369,8 @@ def test_prepare_failure_keeps_the_packages_and_prepare_prefix_when_cleanup_conf
     with pytest.raises(PreparationCommandFailedError) as caught:
         configured.run('work', state=b'state', infrastructure_retries=1)
     assert isinstance(caught.value.__cause__, ServerUnavailableError)
-    assert [step.stdout for step in caught.value.__cause__.results] == ['python3 -m pip install -- example', 'first']
-    assert list(commands.values()) == ['python3 -m pip install -- example', 'first', 'second']
+    assert [step.stdout for step in caught.value.__cause__.results] == [pip_install('example'), 'first']
+    assert list(commands.values()) == [pip_install('example'), 'first', 'second']
     assert all(client.is_closed for client in api_stub.clients)
 
 
@@ -10401,7 +10410,7 @@ def test_direct_installation_keeps_the_completed_prefix_on_generic_loss(rejected
     def submit(request):
         command = json.loads(request.content)['command']
         submissions.append(command)
-        if command == 'python3 -m pip install -- ' + rejected_package:
+        if command == pip_install(rejected_package):
             return httpx.Response(409, json={'detail': 'Isolate is not ready'})
         return httpx.Response(202, json={'id': api_stub.command_id, 'queued_deadline': LIVE_EXPIRY})
 
@@ -10423,7 +10432,7 @@ def test_direct_installation_keeps_the_completed_prefix_on_generic_loss(rejected
         assert [output.stdout for output in caught.value.results] == ['ok\n']
         assert type(caught.value.__cause__) is IsolateLostError
     expected_packages = ['first', 'next'] if rejected_package == 'next' else ['first']
-    assert submissions == ['python3 -m pip install -- ' + package for package in expected_packages]
+    assert submissions == [pip_install(package) for package in expected_packages]
 
 
 @pytest.mark.parametrize(('stage', 'expected', 'policy'), [
@@ -10439,8 +10448,8 @@ def test_host_loss_does_not_replay_commands_already_accepted_during_setup(stage,
         configured.packages = None
         configured.prepare = ['first']
 
-    rejected = {'packages': 'python3 -m pip install -- next', 'prepare': 'prepare', 'work': 'work'}[stage]
-    completed = 'first' if stage == 'work' else 'python3 -m pip install -- first'
+    rejected = {'packages': pip_install('next'), 'prepare': 'prepare', 'work': 'work'}[stage]
+    completed = 'first' if stage == 'work' else pip_install('first')
     first_id, next_id = api_stub.isolate_id, str(uuid4())
     first_path = f'/v1/isolates/{first_id}'
     allocations = iter((first_id, next_id))

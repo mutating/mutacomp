@@ -14,7 +14,11 @@ from tarfile import open as open_tar
 import pytest
 from cantok import TimeoutToken
 from throng import throng
-from throng.errors import PreparationCommandFailedError
+from throng.errors import (
+    CannotInstallDependencyError,
+    InterruptedInstallationError,
+    PreparationCommandFailedError,
+)
 
 from mutacomp import MutacompManager, Settings
 from mutacomp.errors import MetadataError, ServerUnavailableError
@@ -317,6 +321,50 @@ def test_command_directory_and_environment_cross_http(mock_api, monkeypatch, tmp
     with manager.scope as isolate:
         output = isolate.run(python_command("import os; from pathlib import Path; print(Path.cwd().name + '|' + os.environ['MUTACOMP_COMMAND_PROBE'])"))
         assert output.stdout == 'nested|works\n'
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX PATH resolution and executables are required')
+def test_package_installation_crosses_http_with_the_pep668_flag(mock_api, monkeypatch, tmp_path):
+    """Prove the PEP 668 flag reaches the remote executor as real argv and that failure evidence survives the wire."""
+    monkeypatch.setenv('MUTACOMP_TOKEN', 'valid-token')
+    fake_bin = tmp_path / 'fake-bin'
+    fake_bin.mkdir()
+    (fake_bin / 'python3').write_text(
+        '#!/bin/sh\n'
+        "printf '%s\\n' \"$@\" >> \"$MUTACOMP_TEST_ARGV_LOG\"\n"
+        "if [ \"$MUTACOMP_TEST_PIP_MODE\" = pep668 ]; then\n"
+        "    echo 'error: externally-managed-environment' >&2\n"
+        '    exit 1\n'
+        'fi\n'
+        'exit 0\n',
+    )
+    (fake_bin / 'python3').chmod(0o755)
+    source = tmp_path / 'source'
+    source.mkdir()
+    expected_argv = ['-m', 'pip', 'install', '--break-system-packages', '--', 'six']
+
+    def manager_for(mode, log, packages=None):
+        return MutacompManager(source, packages=packages, settings=Settings(
+            api_url=mock_api.url, poll_interval=0.01,
+            env={'PATH': str(fake_bin) + os.pathsep + os.environ['PATH'], 'MUTACOMP_TEST_ARGV_LOG': str(log), 'MUTACOMP_TEST_PIP_MODE': mode},
+        ))
+
+    with manager_for('ok', tmp_path / 'successful.log').scope as isolate:
+        isolate.install('six')
+    assert (tmp_path / 'successful.log').read_text().splitlines() == expected_argv
+
+    buffer = BytesIO()
+    with open_tar(fileobj=buffer, mode='w'):
+        pass
+    with pytest.raises(InterruptedInstallationError) as caught:
+        manager_for('pep668', tmp_path / 'blocked.log', packages=['six']).get(buffer.getvalue())
+    failure = caught.value.__cause__
+    assert type(failure) is CannotInstallDependencyError
+    assert failure.result is not None
+    assert failure.result.returncode == 1
+    assert 'externally-managed-environment' in failure.result.stderr
+    assert str(failure) == "The installation of package 'six' failed (command: 'python3 -m pip install --break-system-packages -- six')."
+    assert (tmp_path / 'blocked.log').read_text().splitlines() == expected_argv
 
 
 def test_shell_redirection_crosses_http(mock_api, monkeypatch, tmp_path):

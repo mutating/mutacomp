@@ -61,7 +61,7 @@ with manager.scope as isolate:
 
 Each allocation uploads an independent tar snapshot of the source directory, and local files are never changed. Commands in the same isolate share its working directory. `exclude` accepts gitignore-style patterns; empty directories, file permissions, and internal symlinks are preserved. Use a context manager to release remote capacity promptly.
 
-The standard throng arguments `path`, `exclude`, `prepare`, and `packages` are supported. Preparation and package installation run before the isolate is returned; `packages` installs Python dependencies with `python3 -m pip` and follows throng's cleanup and exception behavior.
+The standard throng arguments `path`, `exclude`, `prepare`, and `packages` are supported. Preparation and package installation run before the isolate is returned; `packages` installs Python dependencies with `python3 -m pip --break-system-packages` — the Ubuntu runtime marks its interpreter as externally managed (PEP 668), and the executor is not root, so packages land in the user site and are importable by subsequent commands — and follows throng's cleanup and exception behavior.
 
 ## Configuration
 
@@ -224,7 +224,7 @@ Permission, network, HTTP, and malformed-data failures raise `MetadataError`, ra
 - Commands on a single isolate are serialized. A manager can allocate several independent isolates concurrently. Closing waits for in-flight operations before closing the HTTP client.
 - Initial state rejects missing/unreadable directories, dangling or escaping symlinks, and special files such as FIFOs. Links inside the source tree are rewritten to relative targets. Excluded files/directories are not uploaded; exclusions do not read `.gitignore` automatically. Size limits include tar headers and padding.
 - Artifact downloads must match `X-Content-SHA256`. Oversized, malformed, mismatched, or contradictory API replies raise `ProtocolError`. Redirects are not followed, and HTTP proxy environment variables are not inherited by the transport.
-- The bundled ARM64 runtime and its images must contain the executables used by your commands. `packages` requires working Python/pip and the corresponding remote network access. Runtime image availability, resources, and shared isolation policies are decided by the server.
+- The bundled ARM64 runtime and its images must contain the executables used by your commands. `packages` requires working Python/pip and the corresponding remote network access. The runtime's Python follows PEP 668 (`EXTERNALLY-MANAGED`); the plugin therefore installs with `--break-system-packages`, which is a no-op on images without the marker (pip 23.1+). Runtime image availability, resources, and shared isolation policies are decided by the server.
 
 ## Troubleshooting
 
@@ -232,6 +232,7 @@ Permission, network, HTTP, and malformed-data failures raise `MetadataError`, ra
 - `401` / `403`: the token is invalid, expired, revoked, or lacks permissions. Run `mutacomp init` to replace it.
 - `mutacomp status` exits with 1: the server is unreachable or not ready, or the token is rejected.
 - A command times out or cancellation is slow: check `command_timeout`; the server enforces the final deadline, and the client waits for a terminal result.
+- A `pip` call you run yourself inside a command fails with `externally-managed-environment`: the runtime's Python is externally managed (PEP 668). `install()`/`packages` already pass `--break-system-packages` for you; for your own pip invocations set `MUTACOMP_ENV='{"PIP_BREAK_SYSTEM_PACKAGES":"1"}'` or call `python3 -m pip install --break-system-packages`.
 - An uncertain command outcome: create a new isolate instead of continuing the sequence.
 
 ## Development
