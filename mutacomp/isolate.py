@@ -101,6 +101,8 @@ DISPATCHED = frozenset(('dispatched', 'running'))
 INFERRED_EXPIRY = frozenset((_LossEvidence.LEASE_DEADLINE, _LossEvidence.OBSERVED_LEASE_EXPIRY))
 PROVISIONAL_EXPIRY = INFERRED_EXPIRY | {_LossEvidence.PENDING_EXPIRY_CANCELLATION}
 _CancellationSource = Literal['token', 'deadline', 'abort']
+# Ubuntu's runtime images mark their interpreter as externally managed (PEP 668); without the flag pip refuses every installation. For pip >= 23.1 the flag is a harmless no-op on images without the marker, and the executor is not root, so packages land in the user site.
+_PIP_INSTALL = 'python3 -m pip install --break-system-packages -- '
 _Error = TypeVar('_Error', bound=BaseException)
 _LeaseError = TypeVar('_LeaseError', bound=MutacompError)
 _CallbackValue = TypeVar('_CallbackValue')
@@ -2528,11 +2530,12 @@ class MutacompIsolate(AbstractIsolate):
                     raise InterruptedInstallationError('Package installation was canceled.')
                 if not package.strip() or '\0' in package:
                     raise ValueError('Package names must be nonempty strings without NUL.')
-                result = self.run('python3 -m pip install -- ' + shlex.quote(package), token=token)
+                command = _PIP_INSTALL + shlex.quote(package)
+                result = self.run(command, token=token)
                 if isinstance(result, MutacompResult) and result.killed_by_token:
                     raise InterruptedInstallationError('Package installation was canceled.')
                 if not result.success:
-                    self._raise_failed_step(CannotInstallDependencyError('Remote package installation failed.', result))
+                    self._raise_failed_step(CannotInstallDependencyError(f'The installation of package {package!r} failed (command: {command!r}).', result))
                 if isinstance(result, MutacompResult) and result._isolate_lost:
                     raise self._chain_interruption(self._lease.cleanup.results) from self._lease.loss
 

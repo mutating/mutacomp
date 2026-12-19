@@ -624,16 +624,39 @@ def test_setup_failure_uses_throng_cleanup(phase, error, entrypoint, configured,
 def test_package_installation_quotes_arguments_and_propagates_failure(extra_package, configured, api_stub):
     """Prevent dropping later packages, shell injection or continuing installation after a pip failure."""
     packages = ['example>=1; echo bad'] + (['second-package'] if extra_package else [])
-    expected = ["python3 -m pip install -- 'example>=1; echo bad'"] + (['python3 -m pip install -- second-package'] if extra_package else [])
+    # Golden literals: the PEP 668 flag must stay present and before the '--' separator.
+    expected = ["python3 -m pip install --break-system-packages -- 'example>=1; echo bad'"] + (['python3 -m pip install --break-system-packages -- second-package'] if extra_package else [])
     with configured.scope as isolate:
         isolate.install(*packages)
         commands = [json.loads(r.content)['command'] for r in api_stub.requests if r.url.path.endswith('/commands')]
         assert commands == expected
         api_stub.routes['POST', '/v1/commands/results'] = lambda _request: result(api_stub, success=False, returncode=1)
-        with pytest.raises(CannotInstallDependencyError):
+        with pytest.raises(CannotInstallDependencyError) as caught:
             isolate.install('example', 'never-installed')
+        assert str(caught.value) == "The installation of package 'example' failed (command: 'python3 -m pip install --break-system-packages -- example')."
         commands = [json.loads(r.content)['command'] for r in api_stub.requests if r.url.path.endswith('/commands')]
-        assert commands == [*expected, 'python3 -m pip install -- example']
+        assert commands == [*expected, 'python3 -m pip install --break-system-packages -- example']
+
+
+@pytest.mark.parametrize(('package', 'quoted'), [
+    ('pytest', 'pytest'),
+    ('example>=1; echo bad', "'example>=1; echo bad'"),
+])
+def test_package_installation_failure_names_the_package_and_command(package, quoted, configured, api_stub):
+    """Tell the user exactly which package and command failed to install."""
+    command = f'python3 -m pip install --break-system-packages -- {quoted}'
+    api_stub.routes['POST', '/v1/commands/results'] = lambda _request: result(api_stub, success=False, returncode=1)
+    with configured.scope as isolate:
+        with pytest.raises(CannotInstallDependencyError) as caught:
+            isolate.install(package)
+        assert str(caught.value) == f'The installation of package {package!r} failed (command: {command!r}).'
+        # The command result carries the remote evidence (e.g. PEP 668 stderr) that throngtest renders.
+        assert caught.value.result is not None
+        assert caught.value.result.returncode == 1
+        assert caught.value.result.stdout == 'out'
+        assert caught.value.result.stderr == ''
+        commands = [json.loads(r.content)['command'] for r in api_stub.requests if r.url.path.endswith('/commands')]
+        assert commands == [command]
 
 
 @pytest.mark.parametrize('records', [[], ['single_core'], ['multi_core'], ['single_core', 'multi_core']])
