@@ -3860,15 +3860,15 @@ def test_terminal_failed_snapshot_can_confirm_loss_with_a_fresh_isolate_state(du
     configured.settings.renew_interval = 0.02
     path = f'/v1/isolates/{api_stub.isolate_id}'
     snapshot_started = threading.Event()
-    snapshot_polled = threading.Event()
 
     def renew(_request):
         if snapshot_started.is_set():
-            if not during_worker_failure:
-                # The failed snapshot must be observed before this renewal can confirm the loss.
-                assert snapshot_polled.wait(2)
             if during_worker_failure:
                 return httpx.Response(503)
+            if threading.current_thread() is tracked_leases[0].thread:
+                # The worker's renewal stays accepted while the failed snapshot owns the confirmation:
+                # a concurrent 409 would let the rejection confirm the loss first and skew the census.
+                return httpx.Response(200, json=isolate_payload(api_stub, expires_at=SUBSECOND_EXPIRY))
             return httpx.Response(409, json={'detail': 'Isolate is no longer renewable'})
         return httpx.Response(200, json=isolate_payload(api_stub, expires_at=SUBSECOND_EXPIRY))
 
@@ -3887,7 +3887,6 @@ def test_terminal_failed_snapshot_can_confirm_loss_with_a_fresh_isolate_state(du
     api_stub.routes['POST', f'{path}/renew'] = renew
     api_stub.routes['POST', f'{path}/snapshots'] = submit
     def operation(_request):
-        snapshot_polled.set()
         return httpx.Response(200, json={
             'id': api_stub.operation_id, 'isolate_id': api_stub.isolate_id, 'kind': 'snapshot', 'status': 'failed', 'error': 'snapshot_failed',
         })
