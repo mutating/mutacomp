@@ -63,6 +63,12 @@ def _image(value: str) -> bool:
     return _utf8(value) and bool(value.strip()) and len(value) <= 300
 
 
+# get_python() consumers invoke the declared path without the runtime PATH, so only an absolute
+# POSIX path is a valid declaration; a custom value must still exist inside the runtime image.
+def _python(value: str) -> bool:
+    return _utf8(value) and value.startswith('/') and '\0' not in value and len(value) <= 1024
+
+
 def _attempts(value: int) -> bool:
     return type(value) is int and 1 <= value <= 10
 
@@ -81,6 +87,7 @@ class Settings(Storage):
     api_url: str = Field('https://api.mutating.tech/v1', validation=_url, hide=True)
     ask_for_token: bool = False
     image: str = Field('ubuntu', validation=_image)
+    python: str = Field('/usr/bin/python3', validation=_python)
     cpu: Number = Field(1.0, validation=_cpu)
     ram: Number = Field(0.5, validation=_space)
     disk: Number = Field(1.0, validation=_space)

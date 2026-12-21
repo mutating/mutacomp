@@ -225,6 +225,9 @@ class MutacompManager(AbstractManager):
     def read(self) -> bytes:
         return read_state(self.path, self.exclude, self.settings.max_artifact_bytes)
 
+    def get_python(self) -> str:
+        return self.settings.python
+
     @property
     def scope(self) -> ContextIsolateManager:
         return _MutacompScope(self)
