@@ -19,7 +19,7 @@
 
 Run [throng](https://github.com/mutating/throng) commands on your Mutating Compute fleet. Personal and organization tokens share the same API; the server selects the available computers.
 
-Requires Python 3.8+ and throng 0.0.13+. The remote platform is fixed to `linux / arm64 / powercell-ubuntu-arm64-v1`.
+Requires Python 3.8+ and throng 0.0.17+. The remote platform is fixed to `linux / arm64 / powercell-ubuntu-arm64-v1`.
 
 ## Contents
 
@@ -63,6 +63,8 @@ Each allocation uploads an independent tar snapshot of the source directory, and
 
 The standard throng arguments `path`, `exclude`, `prepare`, and `packages` are supported. Preparation and package installation run before the isolate is returned; `packages` installs Python dependencies with `python3 -m pip --break-system-packages` — the Ubuntu runtime marks its interpreter as externally managed (PEP 668), and the executor is not root, so packages land in the user site and are importable by subsequent commands — and follows throng's cleanup and exception behavior.
 
+The manager also declares its remote interpreter for throng 0.0.17+: `get_python()` returns the `python` setting, which defaults to `/usr/bin/python3` — the stable system-Python path of the fixed Ubuntu runtime, independent of any minor version. Scripts built on top of throng can invoke it inside isolates without relying on the runtime `PATH`; override the setting only with an interpreter that exists inside the runtime image.
+
 ## Configuration
 
 For explicit settings:
@@ -102,6 +104,7 @@ Or use environment variables such as `MUTACOMP_CPU=2`, `MUTACOMP_COMMAND_TIMEOUT
 | `api_url` | `MUTACOMP_API_URL` | `https://api.mutating.tech/v1` | API base URL; HTTP(S), no credentials, query, or fragment. Include `/v1`. |
 | `ask_for_token` | `MUTACOMP_ASK_FOR_TOKEN` | `false` | Open `manager.init()` when no credential exists. |
 | `image` | `MUTACOMP_IMAGE` | `ubuntu` | Image supported by the fixed runtime; the server validates supported references. |
+| `python` | `MUTACOMP_PYTHON` | `/usr/bin/python3` | Absolute POSIX path that `get_python()` declares for throng consumers; a custom value must exist inside the runtime image, and package installation still uses the runtime `python3` from `PATH`. |
 | `cpu` | `MUTACOMP_CPU` | `1` | vCPUs, converted to integer millicores; at least 1 millicore, at most 1000 vCPUs. |
 | `ram` | `MUTACOMP_RAM` | `0.5` | GiB, converted to integer bytes; 1 byte through 1 EiB. |
 | `disk` | `MUTACOMP_DISK` | `1` | GiB, converted to integer bytes; 1 byte through 1 EiB. |
