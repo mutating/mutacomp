@@ -9653,12 +9653,12 @@ def test_chain_reconciles_its_prefix_before_concurrent_cleanup_closes_http(linke
         if command == 'first':
             return httpx.Response(202, json={'id': api_stub.command_id, 'queued_deadline': LIVE_EXPIRY})
         second_submitted.set()
+        # Record the expiry loss deterministically: if the lease worker's renewal rejection instead
+        # fails the lease with a non-loss error, the chain would wait for a confirmation that never
+        # arrives, and the 409 below must only reach a lease that already has a recorded loss.
+        isolate._lease.fail(IsolateLeaseExpiredError('The API reports that the isolate lease expired.'))
         assert isolate._lease.stop.wait(10)
         assert delete_requested.wait(10)
-        deadline = perf_counter() + 10
-        while isolate._lease.loss is None and perf_counter() < deadline:
-            sleep(0.001)
-        assert isolate._lease.loss is not None
         return httpx.Response(409, json={'detail': 'Isolate is not ready'})
 
     def renew(_request):
