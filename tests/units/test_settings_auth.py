@@ -34,6 +34,7 @@ def test_settings_defaults_and_skelet_sources(tmp_path, monkeypatch):
     defaults = Settings()
     assert (defaults.cpu, defaults.ram, defaults.disk, defaults.command_timeout) == (1.0, 0.5, 1.0, 3600)
     assert defaults.image == 'ubuntu'
+    assert defaults.python == '/usr/bin/python3'
     assert defaults.api_url == 'https://api.mutating.tech/v1'
     assert defaults.ask_for_token is False
     assert defaults.shell is False
@@ -46,14 +47,18 @@ def test_settings_defaults_and_skelet_sources(tmp_path, monkeypatch):
     ) == (10.0, 0.2, 300.0, 40.0, 60.0, 3, 0.1, 100 * 1024 ** 2, 16 * 1024 ** 2)
     assert defaults.api_url == 'https://api.mutating.tech/v1'
     assert defaults.ask_for_token is False
-    (tmp_path / 'pyproject.toml').write_text('[tool.mutacomp]\ncpu = 2.0\ncommand_timeout = 7200\n')
+    (tmp_path / 'pyproject.toml').write_text('[tool.mutacomp]\ncpu = 2.0\ncommand_timeout = 7200\npython = "/opt/pyproject-python"\n')
     (tmp_path / 'mutacomp.toml').write_text('cpu = 3.0\n')
     assert Settings().cpu == 3.0
+    assert Settings().python == '/opt/pyproject-python'
     monkeypatch.setenv('MUTACOMP_CPU', '4.0')
     assert Settings().cpu == 4.0
     monkeypatch.setenv('MUTACOMP_CPU', '5.0')
     assert Settings().cpu == 5.0
     assert Settings(cpu=6.0).cpu == 6.0
+    monkeypatch.setenv('MUTACOMP_PYTHON', '/opt/env-python')
+    assert Settings().python == '/opt/env-python'
+    assert Settings(python='/opt/explicit-python').python == '/opt/explicit-python'
 
 
 @pytest.mark.parametrize(('field', 'value'), [
@@ -76,6 +81,8 @@ def test_settings_defaults_and_skelet_sources(tmp_path, monkeypatch):
     ('env', {'A': 'x\0y'}), ('env', {'K' * 201: 'value'}), ('env', {'K': 'v' * 8193}),
     ('env', {f'K{index}': 'value' for index in range(101)}),
     ('cwd', 1), ('image', 1), ('image', '   '), ('image', 'x' * 301),
+    ('python', 1), ('python', ''), ('python', 'python3'), ('python', 'bin/python3'),
+    ('python', ' /usr/bin/python3'), ('python', '/usr/bin/python3\0x'), ('python', '/' + 'x' * 1024),
     ('api_url', 'file:///tmp/api'), ('api_url', 'ftp://api.invalid/v1'), ('api_url', 'ws://api.invalid/v1'),
     ('api_url', 'http://host:0/v1'), ('api_url', 'https:///v1'), ('api_url', 'https://api.invalid/a b/v1'),
     ('api_url', 'https://user@host/v1'), ('api_url', 'https://:pass@host/v1'),
@@ -92,7 +99,7 @@ def test_settings_accept_valid_boundaries():
         'cpu': 1000.0, 'ram': 1 / 1024 ** 3, 'disk': 2 ** 30, 'command_timeout': 86400,
         'request_timeout': 86400, 'poll_interval': 86400, 'operation_timeout': 86400,
         'cancellation_timeout': 86400, 'renew_interval': 86400, 'retry_attempts': 10, 'retry_backoff': 10.0,
-        'image': 'x' * 300, 'cwd': 'a' * 1024,
+        'image': 'x' * 300, 'cwd': 'a' * 1024, 'python': '/' + 'p' * 1023,
     }
     settings = Settings(**values)
     assert {field: getattr(settings, field) for field in values} == values
@@ -145,6 +152,17 @@ def test_manager_construction_and_read_do_not_resolve_credentials(clean_environm
         manager.get(b'state')
     assert isinstance(caught.value, ThrongError)
     assert not api_stub.requests
+
+
+def test_manager_declares_the_remote_system_python():
+    """Throng consumers must receive the interpreter that exists inside the isolate, not the local one."""
+    assert MutacompManager().get_python() == '/usr/bin/python3'
+
+
+def test_manager_python_declaration_follows_the_setting(tmp_path):
+    """The declared interpreter follows the python setting rather than a fixed constant."""
+    manager = MutacompManager(tmp_path, settings=Settings(python='/opt/custom/python3'))
+    assert manager.get_python() == '/opt/custom/python3'
 
 
 @pytest.mark.parametrize('token', ['!', '~', '!~', 'valid-token'])
@@ -540,7 +558,7 @@ def test_status_reports_unknown_auth_validity_separately(failure, configured, ap
 
 
 @pytest.mark.parametrize(('field', 'value'), [
-    ('cwd', '\ud800'), ('image', '\ud800'),
+    ('cwd', '\ud800'), ('image', '\ud800'), ('python', '\ud800'),
     ('env', {'KEY': '\ud800'}), ('env', {'\ud800': 'value'}),
 ])
 def test_settings_reject_non_utf8_text(field, value):
