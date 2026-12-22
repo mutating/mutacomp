@@ -20,7 +20,6 @@
 
 Run [throng](https://github.com/mutating/throng) commands on your Mutating Compute fleet. Personal and organization tokens share the same API; the server selects the available computers.
 
-Requires Python 3.8+ and throng 0.0.17+. The remote platform is fixed to `linux / arm64 / powercell-ubuntu-arm64-v1`.
 
 ## Contents
 
