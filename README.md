@@ -18,7 +18,7 @@
 ![logo](https://raw.githubusercontent.com/mutating/mutacomp/develop/docs/assets/logo_1.svg)
 
 
-Run [throng](https://github.com/mutating/throng) commands on your Mutating Compute fleet. Personal and organization tokens share the same API; the server selects the available computers.
+Run [throng](https://github.com/mutating/throng) commands on your [Mutating Compute](https://mutating.tech/products/compute/) fleet. Personal and organization tokens share the same API; the server selects the available computers.
 
 
 ## Contents
