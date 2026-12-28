@@ -1,16 +1,16 @@
 [build-system]
-requires = ["setuptools==68.0.0"]
-build-backend = "setuptools.build_meta"
+requires = ['setuptools==68.0.0']
+build-backend = 'setuptools.build_meta'
 
 [project]
-name = "mutacomp"
-version = "0.0.5"
+name = 'mutacomp'
+version = '0.0.6'
 authors = [
-  { name="Evgeniy Blinov", email="zheni-b@yandex.ru" },
+  { name='Evgeniy Blinov', email='zheni-b@yandex.ru' },
 ]
 description = 'Run throng commands on Mutating Compute'
-readme = "README.md"
-requires-python = ">=3.8"
+readme = 'README.md'
+requires-python = '>=3.8'
 dependencies = [
     'throng>=0.0.17',
     'cantok>=0.0.42',
@@ -23,7 +23,7 @@ dependencies = [
     'semver>=3,<4',
 ]
 classifiers = [
-    "Operating System :: OS Independent",
+    'Operating System :: OS Independent',
     'Operating System :: MacOS :: MacOS X',
     'Operating System :: Microsoft :: Windows',
     'Operating System :: POSIX',
@@ -53,35 +53,35 @@ keywords = [
 ]
 
 [tool.setuptools.package-data]
-"mutacomp" = ["py.typed"]
+'mutacomp' = ['py.typed']
 
 [project.scripts]
-mutacomp = "mutacomp.cli:main"
+mutacomp = 'mutacomp.cli:main'
 
 [project.entry-points.throng]
-mutacomp = "mutacomp.plugin"
+mutacomp = 'mutacomp.plugin'
 
 [tool.setuptools.packages.find]
-include = ["mutacomp*"]
+include = ['mutacomp*']
 
 [tool.mutmut]
-paths_to_mutate=["mutacomp"]
+paths_to_mutate=['mutacomp']
 
 [tool.coverage.run]
-branch = "${MUTACOMP_COVERAGE_BRANCH-false}"
-omit = ["*tests*"]
+branch = '${MUTACOMP_COVERAGE_BRANCH-false}'
+omit = ['*tests*']
 parallel = true
-plugins = ["coverage_pyver_pragma"]
-source = ["mutacomp"]
+plugins = ['coverage_pyver_pragma']
+source = ['mutacomp']
 
 [tool.pytest.ini_options]
-norecursedirs = ["build", "mutants"]
+norecursedirs = ['build', 'mutants']
 
 [tool.ruff]
 lint.ignore = ['E501', 'E712', 'PTH123', 'PTH118', 'PLR2004', 'PTH107', 'SIM105', 'SIM102', 'RET503', 'PLR0912', 'C901', 'E731', 'F821']
-lint.select = ["ERA001", "YTT", "ASYNC", "BLE", "B", "A", "COM", "INP", "PIE", "T20", "PT", "RSE", "RET", "SIM", "SLOT", "TID252", "ARG", "PTH", "I", "C90", "N", "E", "W", "D201", "D202", "D419", "F", "PL", "PLE", "PLR", "PLW", "RUF", "TRY201", "TRY400", "TRY401"]
+lint.select = ['ERA001', 'YTT', 'ASYNC', 'BLE', 'B', 'A', 'COM', 'INP', 'PIE', 'T20', 'PT', 'RSE', 'RET', 'SIM', 'SLOT', 'TID252', 'ARG', 'PTH', 'I', 'C90', 'N', 'E', 'W', 'D201', 'D202', 'D419', 'F', 'PL', 'PLE', 'PLR', 'PLW', 'RUF', 'TRY201', 'TRY400', 'TRY401']
 lint.isort.combine-as-imports = true
-format.quote-style = "single"
+format.quote-style = 'single'
 
 [project.urls]
 'Source' = 'https://github.com/mutating/mutacomp'
