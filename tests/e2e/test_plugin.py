@@ -1,27 +1,34 @@
-"""The installed plugin crosses a real HTTP boundary for commands and benchmarks."""
+"""Exercise the installed plugin over local HTTP and QUIC connections."""
 
+import asyncio
+import gc
 import os
 import shlex
 import shutil
 import subprocess
 import sys
 import sysconfig
+import time
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from pathlib import Path
 from tarfile import open as open_tar
+from types import SimpleNamespace
 
 import pytest
 from cantok import TimeoutToken
 from throng import throng
 from throng.errors import (
     CannotInstallDependencyError,
+    InfrastructureError,
     InterruptedInstallationError,
     PreparationCommandFailedError,
 )
 
 from mutacomp import MutacompManager, Settings
-from mutacomp.errors import MetadataError, ServerUnavailableError
+from mutacomp.errors import MetadataError, ServerUnavailableError, StateError
+from tests.e2e.conftest import _exchange
 
 
 def python_command(source):
@@ -33,6 +40,57 @@ def python_command(source):
         + source
     )
     return shlex.quote(sys.executable) + ' -c ' + shlex.quote(source)
+
+
+def test_load_quic_only_on_first_allocation(cli_environment, tmp_path, mock_api):
+    """Keep local throng and CLI startup independent of the remote transport.
+
+    Use a fresh interpreter because test collection imports the QUIC peer.
+    Test cancellation and both size checks before a successful loopback
+    command. A rejected allocation must not load the transport either.
+    """
+    source = tmp_path / 'source'
+    source.mkdir()
+    cli_environment['MUTACOMP_TOKEN'] = 'valid-token'
+    mock_api.limit = 65536
+    code = """
+import sys
+from throng import throng
+
+assert throng['local']
+manager = throng['mutacomp'](sys.argv[1])['mutacomp']
+assert 'aioquic' not in sys.modules
+from mutacomp.cli import main
+try:
+    main(['--help'])
+except SystemExit as error:
+    assert error.code == 0
+assert 'aioquic' not in sys.modules
+from cantok import TimeoutToken
+from mutacomp.errors import OperationCancelledError, StateError
+
+for state, cap, kwargs, expected in [
+    (b'x', None, {'token': TimeoutToken(0)}, OperationCancelledError),
+    (b'xx', 1, {}, StateError),
+    (bytes(65537), None, {}, StateError),
+]:
+    manager.settings.max_artifact_bytes = cap
+    try:
+        manager.get(state, **kwargs)
+    except expected:
+        assert 'mutacomp.channel' not in sys.modules
+        assert 'aioquic' not in sys.modules
+    else:
+        raise AssertionError('expected allocation rejection')
+with manager.scope as isolate:
+    assert isolate.run(sys.argv[2]).stdout == 'ready\\n'
+    assert 'aioquic' in sys.modules
+"""
+    result = subprocess.run(
+        [sys.executable, '-c', code, str(source), python_command("print('ready')")],
+        env=cli_environment, capture_output=True, text=True, timeout=30, check=False,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 @pytest.mark.filterwarnings('error:Consider setting unique=True for slot:SyntaxWarning')
@@ -82,7 +140,7 @@ def test_installed_plugin_executes_chains_and_round_trips_state(mock_api, monkey
 
 
 def test_cancellation_over_http_and_large_output_artifact(mock_api, monkeypatch, tmp_path):
-    """Cancellation reaches the API, and artifact output is complete rather than its preview."""
+    """Cancellation reaches the agent over the relay and large output is returned in full."""
     monkeypatch.setenv('MUTACOMP_TOKEN', 'valid-token')
     manager = MutacompManager(tmp_path, settings=Settings(api_url=mock_api.url, poll_interval=0.01))
     with manager.scope as isolate:
@@ -90,8 +148,8 @@ def test_cancellation_over_http_and_large_output_artifact(mock_api, monkeypatch,
         assert not output.success
         assert output.status == 'cancelled'
         assert output.killed_by_token
-        output = isolate.run(python_command("print('x' * 50000)"))
-        assert output.stdout == 'x' * 50000 + '\n'
+        output = isolate.run(python_command("print('x' * 1_048_576)"))
+        assert output.stdout == 'x' * 1_048_576 + '\n'
         assert output.stdout_bytes == output.stdout.encode()
 
 
@@ -106,6 +164,7 @@ def test_uncertain_command_response_executes_exactly_once(mock_api, monkeypatch,
         output = isolate.run(python_command("from pathlib import Path; print(Path('count').read_text())"))
         assert output.stdout == 'x\n'
     assert len(mock_api.commands) == 2
+    assert mock_api.acknowledgments == list(mock_api.commands)
 
 
 def test_rejected_command_runs_once_in_a_replacement_isolate_over_http(mock_api, monkeypatch, tmp_path):
@@ -118,9 +177,8 @@ def test_rejected_command_runs_once_in_a_replacement_isolate_over_http(mock_api,
     output = manager.run(python_command("print('started')"), infrastructure_retries=1)
 
     assert output.stdout == 'started\n'
-    first, second = [path.split('/')[-2] for method, path, _, _ in mock_api.requests if method == 'POST' and path.endswith('/commands')]
+    first, second = [identifier for identifier, message in mock_api.operations if message['op'] == 'run']
     assert first != second
-    assert any(method == 'GET' and path == f'/v1/isolates/{first}' for method, path, _, _ in mock_api.requests)
     assert [command['isolate_id'] for command in mock_api.commands.values()] == [second]
     assert all(isolate['status'] == 'destroyed' for isolate in mock_api.isolates.values())
 
@@ -378,7 +436,8 @@ def test_shell_redirection_crosses_http(mock_api, monkeypatch, tmp_path):
         assert archive.extractfile('saved.txt').read().strip() == b'123'
 
 
-def test_server_command_timeout_crosses_http(mock_api, monkeypatch, tmp_path):
+def test_agent_command_timeout_crosses_http(mock_api, monkeypatch, tmp_path):
+    """An agent timeout must reach throng over HTTP without a client cancellation."""
     monkeypatch.setenv('MUTACOMP_TOKEN', 'valid-token')
     manager = MutacompManager(tmp_path, settings=Settings(api_url=mock_api.url, poll_interval=0.01, command_timeout=1))
     with manager.scope as isolate:
@@ -386,13 +445,13 @@ def test_server_command_timeout_crosses_http(mock_api, monkeypatch, tmp_path):
         assert not output.success
         assert output.status == 'timed_out'
         assert output.killed_by_token is False
-    assert not any(path == '/v1/commands/cancel' for _method, path, _headers, _body in mock_api.requests)
+    assert not any(message['op'] == 'cancel' for _, message in mock_api.operations)
 
 
 def test_provisioning_lease_is_renewed_over_http(mock_api, monkeypatch, tmp_path):
     monkeypatch.setenv('MUTACOMP_TOKEN', 'valid-token')
     mock_api.provisioning_renewals_required = 2
-    manager = MutacompManager(tmp_path, settings=Settings(api_url=mock_api.url, poll_interval=0.01, renew_interval=0.02, operation_timeout=1))
+    manager = MutacompManager(tmp_path, settings=Settings(api_url=mock_api.url, poll_interval=0.01, renew_interval=0.02, provisioning_timeout=10))
     with manager.scope as isolate:
         assert mock_api.renewals >= 2
         assert isolate.run(python_command('print(1)')).success
@@ -413,3 +472,165 @@ def test_request_timeout_interrupts_a_stalled_http_response(phase, mock_api, mon
         finally:
             mock_api.release_response.set()
     assert not mock_api.isolates
+
+
+def test_fallback_transfers_multiframe_state_result_and_snapshot(mock_api, monkeypatch, tmp_path):
+    """Cross relay boundaries with a binary file and verify the snapshot and stdout byte for byte."""
+    monkeypatch.setenv('MUTACOMP_TOKEN', 'valid-company')
+    source = tmp_path / 'source'
+    source.mkdir()
+    data = bytes(range(256)) * 5000
+    (source / 'data').write_bytes(data)
+    manager = MutacompManager(source, settings=Settings(api_url=mock_api.url))
+    mock_api.limit = len(manager.read())
+    command = python_command(r"from pathlib import Path; sys.stdout.buffer.write(Path('data').read_bytes()); sys.stderr.buffer.write(b'\xff')")
+    with manager.scope(transfer_timeout=120, provisioning_timeout=34) as isolate:
+        output = isolate.run(command)
+        assert output.success
+        assert output.stdout_bytes == data
+        assert output.stderr_bytes == b'\xff'
+        assert output.stderr == '\ufffd'
+        snapshot = isolate.read()
+    with open_tar(fileobj=BytesIO(snapshot)) as archive:
+        assert archive.extractfile('data').read() == data
+    assert len(mock_api.frame_sizes) >= 3
+    row, = mock_api.isolates.values()
+    assert row['transfer']['transfer_timeout'] == 120
+    assert row['transfer']['provisioning_timeout'] == 34
+    assert [message['op'] for _, message in mock_api.operations] == ['hello', 'state', 'run', 'ack', 'snapshot', 'ack']
+    assert mock_api.acknowledgments == [message['id'] for _, message in mock_api.operations if message['op'] in ('run', 'snapshot')]
+    assert all(path != '/v1/artifacts' and '/commands' not in path for _, path, _, _ in mock_api.requests)
+
+
+def test_artifact_limit_is_checked_before_allocation(mock_api, monkeypatch, tmp_path):
+    """A per-tenant transport limit is refreshed even for manually supplied state."""
+    monkeypatch.setenv('MUTACOMP_TOKEN', 'valid-token')
+    manager = MutacompManager(tmp_path, settings=Settings(api_url=mock_api.url))
+    state = manager.read()
+    mock_api.limit = len(state) - 1
+    with pytest.raises(StateError):
+        manager.get(state)
+    assert not mock_api.isolates
+    assert not mock_api.frame_sizes
+    mock_api.limit = len(state)
+    with manager.scope(state=state):
+        assert len(mock_api.isolates) == 1
+    requests = [headers for _, path, headers, _ in mock_api.requests if path == '/v1/artifacts/limit']
+    assert len(requests) == 2
+    assert all(headers['Authorization'] == 'Bearer valid-token' for headers in requests)
+
+
+def test_direct_quic_state_command_cancellation_and_snapshot_bypass_api(quic_agent, tmp_path, monkeypatch):
+    """The API can coordinate a complete session without seeing any command or state bytes."""
+    monkeypatch.setenv('MUTACOMP_TOKEN', 'valid-token')
+    source = tmp_path / 'src'
+    source.mkdir()
+    payload = b'private-archive-data' * 5000
+    (source / 'input').write_bytes(payload)
+    settings = Settings(api_url=quic_agent.url, env={'VALUE': 'private-environment'}, poll_interval=0.01, command_timeout=15)
+    manager = MutacompManager(source, settings=settings)
+    with manager.scope(transfer_timeout=60, provisioning_timeout=30) as isolate:
+        output = isolate.run(python_command(
+            "import os; from pathlib import Path; print('private-command', os.environ['VALUE']); "
+            "Path('saved').write_bytes(Path('input').read_bytes()[::-1])",
+        ))
+        assert output.stdout == 'private-command private-environment\n'
+        assert quic_agent.ack_received.wait(10)
+        quic_agent.ack_received.clear()
+        cancelled = isolate.run(python_command('import time; time.sleep(10)'), token=TimeoutToken(0.5))
+        assert cancelled.killed_by_token
+        assert quic_agent.ack_received.wait(10)
+        quic_agent.ack_received.clear()
+        with open_tar(fileobj=BytesIO(isolate.read())) as archive:
+            assert archive.extractfile('saved').read() == payload[::-1]
+        assert quic_agent.ack_received.wait(10)
+    row, = quic_agent.isolates.values()
+    assert row['transport'] == 'p2p'
+    assert row['status'] == 'destroyed'
+    assert [message['op'] for _, message in quic_agent.operations] == [
+        'hello', 'state', 'run', 'ack', 'run', 'cancel', 'ack', 'snapshot', 'ack',
+    ]
+    for _, path, _, body in quic_agent.requests:
+        assert '/relay' not in path
+        assert '/commands' not in path
+        assert b'private-' not in body
+        assert b'valid-token' not in body
+
+
+@pytest.mark.parametrize('eof', [False, True])
+def test_mock_quic_exchange_reaps_its_reader(eof, mock_api):
+    """A lost reply must not leave a read behind or drop its exception.
+
+    Complete a fake process immediately to abandon a pending read. In the
+    second case let EOF win the race with a failed write and capture any
+    unobserved task exception through the event loop's error handler.
+    """
+    async def exercise():
+        errors = []
+        asyncio.get_running_loop().set_exception_handler(lambda _loop, info: errors.append(info['message']))
+        reader = asyncio.StreamReader()
+        hello = b'J{"op":"hello","isolate_id":"a","ticket":"test"}'
+        reader.feed_data(len(hello).to_bytes(4, 'big') + hello)
+        mock_api.isolates['a'] = dict(id='a', ticket='test', pending=deque(), active='command')
+        mock_api.agent.poll_process = lambda row: row.update(active=None)
+        mock_api.lose_first_result = not eof
+
+        async def drain():
+            reader.feed_eof()
+            await asyncio.sleep(0)
+            raise ConnectionResetError
+
+        writer = SimpleNamespace(write=lambda _: None, drain=drain, close=lambda: None)
+        await _exchange(reader, writer, mock_api, errors)
+        # Check before yielding. A stray cancel() could otherwise finish here.
+        assert asyncio.all_tasks() == {asyncio.current_task()}
+        gc.collect()
+        assert not errors
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize('retries', [0, 1])
+def test_lost_quic_result_respects_throng_retry_policy(retries, quic_agent, tmp_path, monkeypatch):
+    """Only a new allocation may repeat a command whose result could not be delivered."""
+    monkeypatch.setenv('MUTACOMP_TOKEN', 'valid-token')
+    source = tmp_path / 'src'
+    source.mkdir()
+    marker = tmp_path / 'executions'
+    quic_agent.lose_first_result = True
+    manager = MutacompManager(source, settings=Settings(api_url=quic_agent.url, poll_interval=0.01))
+    command = python_command(
+        f"from pathlib import Path; marker = Path({str(marker)!r}); "
+        "marker.write_text((marker.read_text() if marker.exists() else '') + 'x'); "
+        "print(marker.read_text())",
+    )
+    if retries:
+        assert manager.run(command, infrastructure_retries=retries).stdout == 'xx\n'
+    else:
+        with pytest.raises(InfrastructureError):
+            manager.run(command, infrastructure_retries=retries)
+    assert marker.read_text() == 'x' * (1 + retries)
+    assert len(quic_agent.isolates) == 1 + retries
+    assert [identifier for identifier, message in quic_agent.operations if message['op'] == 'run'] == list(quic_agent.isolates)
+    assert all(row['transport'] == 'p2p' and row['status'] == 'destroyed' for row in quic_agent.isolates.values())
+    assert not any('/relay' in path for _, path, _, _ in quic_agent.requests)
+
+
+def test_short_request_timeout_allows_the_relay_to_wait(mock_api, monkeypatch, tmp_path):
+    """A healthy long poll may exceed the network timeout. Delay one actual HTTP GET
+    before sending its headers and check that throng runs the subprocess only once.
+    """
+    monkeypatch.setenv('MUTACOMP_TOKEN', 'valid-token')
+    settings = Settings(api_url=mock_api.url, request_timeout=0.5, retry_attempts=1)
+    manager = MutacompManager(tmp_path, settings=settings)
+    poll = mock_api.agent.poll_process
+
+    def delayed(row):
+        monkeypatch.setattr(mock_api.agent, 'poll_process', poll)
+        time.sleep(0.75)
+        poll(row)
+
+    monkeypatch.setattr(mock_api.agent, 'poll_process', delayed)
+    result = manager.run(python_command('print(42)'), infrastructure_retries=0)
+    assert result.stdout.strip() == '42'
+    assert len(mock_api.commands) == 1

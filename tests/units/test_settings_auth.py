@@ -38,13 +38,15 @@ def test_settings_defaults_and_skelet_sources(tmp_path, monkeypatch):
     assert defaults.api_url == 'https://api.mutating.tech/v1'
     assert defaults.ask_for_token is False
     assert defaults.shell is False
+    assert defaults.provisioning_timeout == 600
+    assert defaults.transfer_timeout == 600
     assert defaults.cwd == '.'
     assert defaults.env == {}
     assert (
         defaults.request_timeout, defaults.poll_interval, defaults.operation_timeout,
         defaults.cancellation_timeout, defaults.renew_interval, defaults.retry_attempts,
         defaults.retry_backoff, defaults.max_artifact_bytes, defaults.max_response_bytes,
-    ) == (10.0, 0.2, 300.0, 40.0, 60.0, 3, 0.1, 100 * 1024 ** 2, 16 * 1024 ** 2)
+    ) == (10.0, 0.2, 300.0, 40.0, 60.0, 3, 0.1, None, 16 * 1024 ** 2)
     assert defaults.api_url == 'https://api.mutating.tech/v1'
     assert defaults.ask_for_token is False
     (tmp_path / 'pyproject.toml').write_text('[tool.mutacomp]\ncpu = 2.0\ncommand_timeout = 7200\npython = "/opt/pyproject-python"\n')
@@ -64,6 +66,8 @@ def test_settings_defaults_and_skelet_sources(tmp_path, monkeypatch):
 @pytest.mark.parametrize(('field', 'value'), [
     ('cpu', 0.0), ('cpu', float('nan')), ('cpu', 1001.0), ('cpu', 0.0001), ('cpu', True),
     ('ram', -1.0), ('ram', True), ('ram', 2 ** 30 + 1), ('disk', float('inf')), ('disk', True), ('disk', 2 ** 30 + 1),
+    ('transfer_timeout', 0), ('transfer_timeout', 86401), ('transfer_timeout', True),
+    ('provisioning_timeout', 0), ('provisioning_timeout', 86401), ('provisioning_timeout', True),
     ('command_timeout', 0), ('command_timeout', 86401), ('command_timeout', True),
     ('poll_interval', 0.0), ('poll_interval', True),
     ('operation_timeout', -1.0), ('operation_timeout', True), ('operation_timeout', 86400.001),
@@ -399,6 +403,21 @@ def test_auth_check_accepts_additional_permissions(configured, api_stub):
         assert api_stub.isolate_id in isolate.get_id()
     finally:
         isolate.kill()
+
+
+@pytest.mark.usefixtures('terminal')
+@pytest.mark.parametrize('state', [None, b'state'])
+@pytest.mark.parametrize('status', [503, 200])
+def test_validation_does_not_restart_interactive_login(state, status, api_stub, monkeypatch, clean_environment):
+    """A failed first login must reach the caller without another prompt from the allocation retry loop."""
+    prompts = []
+    monkeypatch.setattr(getpass, 'getpass', lambda prompt: prompts.append(prompt) or 'candidate')
+    api_stub.routes['GET', '/v1/auth/check'] = lambda _: httpx.Response(status, content=b'invalid json')
+    manager = MutacompManager(settings=Settings(ask_for_token=True, retry_attempts=1))
+    with pytest.raises(ServerUnavailableError if status == 503 else ProtocolError):
+        manager.run('work', state=state, infrastructure_retries=1)
+    assert len(prompts) == len(api_stub.requests) == 1
+    assert not clean_environment.writes
 
 
 @pytest.mark.parametrize('failure', ['network', 'unavailable', 'malformed', 'wrong_scopes', 'deep_json', 'interrupted'])

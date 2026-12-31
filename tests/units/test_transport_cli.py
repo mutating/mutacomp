@@ -1,6 +1,5 @@
 """Transport uncertainty and public CLI behavior are testable independently."""
 
-import hashlib
 import io
 import json
 import os
@@ -25,29 +24,9 @@ from mutacomp.errors import (
 from mutacomp.models import Status
 
 
-def test_retry_reports_the_first_possible_send(configured, api_stub):
-    """A definitely sent failed attempt keeps bounding every later uncertainty window."""
-    configured.settings.retry_attempts = 2
-    configured.settings.retry_backoff = 0.0
-    attempts = []
-    observed = []
-
-    def check(request):
-        attempts.append(request)
-        if len(attempts) == 1:
-            raise httpx.ReadError('The acknowledgement was lost.', request=request)
-        return httpx.Response(200, json={'valid': True, 'scopes': ['read', 'execute']})
-
-    api_stub.routes['GET', '/v1/auth/check'] = check
-    with closing(api_module.API(configured.settings, 'valid-token')) as api:
-        api.request('GET', 'auth/check', on_possible_send=observed.append)
-    assert len(attempts) == 2
-    assert observed == [observed[0], observed[0], observed[0]]
-
-
 @pytest.mark.parametrize('failure', ['connection', 408, 425, 429, 500, 501, 502, 503, 504])
-def test_command_retry_keeps_one_idempotency_key(failure, configured, api_stub):
-    """Prevent transient HTTP failures from aborting commands or replaying them with new keys."""
+def test_allocation_retry_keeps_one_idempotency_key(failure, configured, api_stub):
+    """Prevent transient HTTP failures from aborting allocations or replaying them with new keys."""
     requests = []
     def create(request):
         requests.append(request)
@@ -55,8 +34,8 @@ def test_command_retry_keeps_one_idempotency_key(failure, configured, api_stub):
             if failure == 'connection':
                 raise httpx.ReadError('lost response', request=request)
             return httpx.Response(failure)
-        return httpx.Response(202, json={'id': api_stub.command_id, 'queued_deadline': '2099-01-01T00:00:00Z'})
-    api_stub.routes['POST', f'/v1/isolates/{api_stub.isolate_id}/commands'] = create
+        return httpx.Response(202, json={'id': api_stub.isolate_id, 'status': 'provisioning', 'expires_at': '2099-01-01T00:00:00Z'})
+    api_stub.routes['POST', '/v1/isolates'] = create
     with configured.scope as isolate:
         assert isolate.run('work').success
     assert len(requests) == 2
@@ -73,18 +52,6 @@ def test_retry_backoff_is_exponential_and_capped(api_stub, monkeypatch):
     assert delays == pytest.approx([0.1, 0.2, 0.25])
 
 
-def test_artifact_upload_is_not_replayed_after_uncertain_response(configured, api_stub):
-    """The artifact API has no idempotency key; an uncertain upload is reported once."""
-    calls = []
-    def upload(request):
-        calls.append(request)
-        raise httpx.ReadError('lost response', request=request)
-    api_stub.routes['POST', '/v1/artifacts'] = upload
-    with pytest.raises(ServerUnavailableError):
-        configured.get(b'state')
-    assert len(calls) == 1
-
-
 @pytest.mark.parametrize('status', [300, 302])
 def test_redirects_never_forward_credentials(status, configured, api_stub):
     """A redirected API cannot redirect the bearer token to another origin."""
@@ -94,12 +61,12 @@ def test_redirects_never_forward_credentials(status, configured, api_stub):
     assert len(api_stub.requests) == 1
 
 
-@pytest.mark.parametrize('mode', ['large', 'large_stream', 'bad_id', 'bad_checksum', 'bad_json'])
-def test_upload_response_is_bounded_and_validated(mode, configured, api_stub, byte_stream):
+@pytest.mark.parametrize('mode', ['large', 'large_stream', 'bad_number', 'bad_json'])
+def test_limit_response_is_bounded_and_validated(mode, configured, api_stub, byte_stream):
     """Prevent unsafe replies or cumulative chunk sizes from bypassing control-response limits."""
     configured.settings.max_response_bytes = 128
     if mode in ('large', 'large_stream'):
-        body = json.dumps({'id': api_stub.artifact_id, 'sha256': hashlib.sha256(b'state').hexdigest(), 'padding': 'x' * 128}).encode()
+        body = b'2' + b' ' * 128
         response = (
             httpx.Response(201, stream=byte_stream([body[index:index + 64] for index in range(0, len(body), 64)]))
             if mode == 'large_stream' else httpx.Response(201, content=body)
@@ -107,16 +74,12 @@ def test_upload_response_is_bounded_and_validated(mode, configured, api_stub, by
     elif mode == 'bad_json':
         response = httpx.Response(201, content=b'not json')
     else:
-        response = httpx.Response(201, json={
-            'id': '../../escape' if mode == 'bad_id' else api_stub.artifact_id,
-            'sha256': hashlib.sha256(b'state').hexdigest() if mode == 'bad_id' else 'bad',
-        })
-    api_stub.routes['POST', '/v1/artifacts'] = lambda _request: response
+        response = httpx.Response(200, json=0)
+    api_stub.routes['GET', '/v1/artifacts/limit'] = lambda _request: response
     with pytest.raises(ProtocolError):
         configured.get(b'state')
     assert not any(request.url.path == '/v1/isolates' for request in api_stub.requests)
-    deleted = [request.url.path for request in api_stub.requests if request.method == 'DELETE']
-    assert deleted == (['/v1/artifacts/' + api_stub.artifact_id] if mode == 'bad_checksum' else [])
+    assert not any(request.method == 'DELETE' for request in api_stub.requests)
 
 
 def test_stream_output_handles_closed_and_broken_streams(monkeypatch):
@@ -519,45 +482,17 @@ def test_auth_scope_items_must_be_strings(configured, api_stub):
         configured.get(b'state')
 
 
-@pytest.mark.parametrize('operation', ['allocation', 'snapshot'])
-def test_control_operation_retry_keeps_one_idempotency_key(operation, configured, api_stub):
-    calls = []
-    def respond(request):
-        calls.append(request)
-        if len(calls) == 1:
-            raise httpx.ReadError('lost reply', request=request)
-        if operation == 'allocation':
-            return httpx.Response(202, json={'id': api_stub.isolate_id, 'computer_id': api_stub.computer_id, 'status': 'ready', 'expires_at': '2099-01-01T00:00:00Z'})
-        return httpx.Response(202, json={'id': api_stub.operation_id})
-    path = '/v1/isolates' if operation == 'allocation' else '/v1/isolates/' + api_stub.isolate_id + '/snapshots'
-    api_stub.routes['POST', path] = respond
-    with configured.scope as isolate:
-        if operation == 'snapshot':
-            assert isolate.read() == api_stub.content
-    assert len(calls) == 2
-    assert calls[0].headers['Idempotency-Key'] == calls[1].headers['Idempotency-Key']
-    assert calls[0].content == calls[1].content
-
-
-@pytest.mark.parametrize('operation', ['allocation', 'command', 'snapshot'])
-def test_uncertain_request_exposes_its_stable_idempotency_key(operation, configured, api_stub):
+@pytest.mark.parametrize('entry', ['get', 'run', 'chain'])
+def test_uncertain_allocation_exposes_its_stable_idempotency_key(configured, api_stub, entry):
+    """After an ambiguous POST, manager retries must not reserve again under a new key."""
     calls = []
     def fail(request):
         calls.append(request)
         raise httpx.ReadError('secret upstream body', request=request)
-    path = {'allocation': '/v1/isolates', 'command': '/v1/isolates/' + api_stub.isolate_id + '/commands', 'snapshot': '/v1/isolates/' + api_stub.isolate_id + '/snapshots'}[operation]
-    api_stub.routes['POST', path] = fail
-    def invoke():
-        if operation == 'allocation':
-            configured.get(b'state')
-        else:
-            with configured.scope as isolate:
-                if operation == 'command':
-                    isolate.run('work')
-                else:
-                    isolate.read()
+    api_stub.routes['POST', '/v1/isolates'] = fail
+    args = () if entry == 'get' else ('work',)
     with pytest.raises(ServerUnavailableError) as caught:
-        invoke()
+        getattr(configured, entry)(*args, state=b'state')
     assert len(calls) == configured.settings.retry_attempts
     keys = {call.headers['Idempotency-Key'] for call in calls}
     assert keys == {caught.value.idempotency_key}

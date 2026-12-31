@@ -9,11 +9,14 @@ import subprocess
 import sys
 import threading
 import time
-from contextlib import closing
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, closing, contextmanager, suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Dict, List, Tuple
+from weakref import WeakSet, ref
 
 import httpcore
 import httpx
@@ -30,7 +33,12 @@ from mutacomp.addresses import (
     preferred_first,
 )
 from mutacomp.api import API
-from mutacomp.errors import ServerUnavailableError
+from mutacomp.channel import Channel
+from mutacomp.errors import (
+    ProtocolError,
+    ServerUnavailableError,
+    UnconfirmedResponseError,
+)
 from mutacomp.settings import Settings
 
 DEAD_ADDRESS = '::1'
@@ -130,6 +138,11 @@ class LocalDNS:
 class AuthServer:
     def __init__(self) -> None:
         class Handler(BaseHTTPRequestHandler):
+            def handle(self) -> None:
+                # Interrupted HTTP/1.1 clients may reset while we wait for another request.
+                with suppress(ConnectionResetError):
+                    super().handle()
+
             def _respond(self) -> None:
                 body = AUTH_RESPONSE if self.path == '/v1/auth/check' else b'{}'
                 self.send_response(200)
@@ -453,6 +466,192 @@ def records(*ports: int) -> List[addresses_module.AddressInfo]:
         (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, TEST_HOST, (ALIVE_ADDRESS, port))
         for port in ports
     ]
+
+
+@pytest.mark.usefixtures('paused_cyclic_gc')
+@pytest.mark.parametrize('retry', [None, '429', 'disconnect', 'partial'])
+def test_relay_posts_release_frame_requests_before_collection(auth_server, monkeypatch, retry):
+    """A live connection must not keep previous upload frames until cyclic GC.
+
+    Use real HTTPX request hooks to observe requests without owning them.
+    Retry a 429 and a lost reply before or after headers. No discarded
+    attempt should keep the body.
+    """
+    handler = auth_server.server.RequestHandlerClass
+    received = []
+
+    def accept(server):
+        received.append(server.rfile.read(int(server.headers['Content-Length'])))
+        if retry in ('disconnect', 'partial') and len(received) % 2:
+            if retry == 'partial':
+                server.send_response(200)
+                server.send_header('Content-Length', '2')
+                server.end_headers()
+                server.wfile.write(b'{')
+            server.close_connection = True
+        elif retry == '429' and len(received) % 2:
+            server.send_response(429)
+            server.send_header('Content-Length', '0')
+            server.end_headers()
+        else:
+            server._respond()
+
+    monkeypatch.setattr(handler, 'protocol_version', 'HTTP/1.1')
+    monkeypatch.setattr(handler, 'do_POST', accept, raising=False)
+    port = auth_server.port
+    requests = []
+    config = settings(port)
+    config.retry_backoff = 0
+    config.retry_attempts = attempts = 2 if retry else 1
+    with closing(API(config, 'token', resolver=lambda *_: records(port), cache=AddressCache())) as api:
+        api._client.event_hooks['request'].append(lambda request: requests.append(ref(request)))
+        for seq in range(2):
+            reply = api.request('POST', f'isolates/id/relay?seq={seq}', content=b'B' + bytes([seq]))
+            assert reply.status_code == 200
+            assert len(requests) == (seq + 1) * attempts
+            assert all(request() is None for request in requests)
+        assert received == [b'B\x00'] * attempts + [b'B\x01'] * attempts
+
+
+def test_exhausted_relay_retry_retains_last_network_trace(auth_server, monkeypatch):
+    """Discarding a retry must preserve the final error for diagnostics.
+
+    Close both HTTP connections after reading the frame. Only the first
+    failure is recoverable. Inspect the second through the API error.
+    """
+    released = []
+    release = api_module.release_transport_error
+
+    def observe(error):
+        released.append(error)
+        release(error)
+
+    monkeypatch.setattr(api_module, 'release_transport_error', observe)
+    monkeypatch.setattr(addresses_module, 'release_transport_error', observe)
+
+    def disconnect(server):
+        server.rfile.read(int(server.headers['Content-Length']))
+        server.close_connection = True
+
+    monkeypatch.setattr(auth_server.server.RequestHandlerClass, 'do_POST', disconnect, raising=False)
+    port = auth_server.port
+    config = settings(port)
+    config.retry_backoff = 0
+    config.retry_attempts = 2
+    requests = []
+    with closing(API(config, 'token', resolver=lambda *_: records(port), cache=AddressCache())) as api:
+        api._client.event_hooks['request'].append(requests.append)
+        with pytest.raises(ServerUnavailableError) as caught:
+            api.request('POST', 'isolates/id/relay?seq=0', content=b'Bdata')
+    assert len(requests) == 2
+    failure = caught.value.__context__
+    assert isinstance(failure, httpx.RemoteProtocolError)
+    assert failure.request is requests[1]
+    assert len(released) == 1
+    assert released[0].request is requests[0]
+    assert isinstance(failure.__cause__, httpcore.RemoteProtocolError)
+    assert failure.__cause__.__traceback__ is not None
+
+
+def test_retry_preserves_resolver_traceback(auth_server):
+    """A resolver may save its own httpcore failure for later inspection.
+
+    Fail DNS once in a decorated lookup. Its contextlib wrapper belongs
+    to the caller, so its arguments must survive the successful retry.
+    """
+    saved = []
+    port = auth_server.port
+
+    @contextmanager
+    def context():
+        yield
+
+    @context()
+    def lookup(host):
+        raise httpcore.ConnectError(host)
+
+    def resolver(host, _port):
+        if saved:
+            return records(port)
+        try:
+            lookup(host)
+        except httpcore.ConnectError as cause:
+            wrapper = cause.__traceback__.tb_next.tb_frame
+            saved.append((cause, cause.__traceback__, wrapper.f_locals.copy()))
+            raise httpx.ConnectError('retry lookup') from cause
+
+    config = settings(port)
+    config.retry_backoff = 0
+    config.retry_attempts = 2
+    with closing(API(config, 'token', resolver=resolver, cache=AddressCache())) as api:
+        api.check()
+    (failure, original, arguments), = saved
+    assert original is not None
+    assert failure.__traceback__ is original
+    assert arguments
+    assert original.tb_next.tb_frame.f_locals == arguments
+
+
+@pytest.mark.usefixtures('paused_cyclic_gc')
+def test_address_failover_releases_post_before_collection(auth_server, monkeypatch):
+    """The first connection fails before sending, so no API retry is needed.
+
+    Keep a non-listening socket bound to prevent port reuse. A successful
+    second address must release the request even before cyclic collection.
+    """
+    handler = auth_server.server.RequestHandlerClass
+
+    def accept(server):
+        server.rfile.read(int(server.headers['Content-Length']))
+        server._respond()
+
+    monkeypatch.setattr(handler, 'do_POST', accept, raising=False)
+    requests = []
+    port = auth_server.port
+    with socket.socket() as closed:
+        closed.bind((ALIVE_ADDRESS, 0))
+        resolver = lambda *_: records(closed.getsockname()[1], port)
+        with closing(API(settings(port), 'token', resolver=resolver, cache=AddressCache())) as api:
+            api._client.event_hooks['request'].append(lambda request: requests.append(ref(request)))
+            assert api.request('POST', 'isolates/id/relay?seq=0', content=b'Bdata').status_code == 200
+            transport = api._client._transport
+            assert isinstance(transport, AddressTransport)
+            assert len(transport._transports) == 2
+            assert len(requests) == 1
+            assert requests[0]() is None
+
+
+@pytest.mark.usefixtures('paused_cyclic_gc')
+def test_cached_retry_response_releases_failed_alternate(auth_server, reset_server, monkeypatch):
+    """Keep a 503 when the next address disconnects, then succeed on retry.
+
+    Both HTTP requests must become unreachable even though the error on
+    the second address was hidden by the saved response.
+    """
+    calls = []
+    requests = []
+    port = auth_server.port
+
+    def first_address(server):
+        calls.append(server.path)
+        if len(calls) == 1:
+            server.send_response(503)
+            server.send_header('Content-Length', '0')
+            server.end_headers()
+        else:
+            server._respond()
+
+    monkeypatch.setattr(auth_server.server.RequestHandlerClass, 'do_GET', first_address)
+    config = settings(port)
+    config.retry_backoff = 0
+    config.retry_attempts = 2
+    resolver = lambda *_: records(port, reset_server.port)
+    with closing(API(config, 'token', resolver=resolver, cache=AddressCache())) as api:
+        api._client.event_hooks['request'].append(lambda request: requests.append(ref(request)))
+        api.check()
+        assert reset_server.connections == 1
+        assert len(requests) == 2
+        assert all(request() is None for request in requests)
 
 
 def test_api_skip_body_response_caches_the_answer(tmp_path, auth_server):
@@ -1076,7 +1275,7 @@ def test_transport_replaces_its_process_after_a_fork(tmp_path, monkeypatch):
     transport = AddressTransport(AddressCache(tmp_path / 'addresses.json'), lambda _host, _port: records(80))
     transport._lock.acquire()
     transport._transports['old'] = FakeTransport(None, [], 'old')
-    transport._active_transports['old'] = 1
+    transport._active_transports['old'] = {object()}
     transport._evict_transports.add('old')
     transport._failed.add((TEST_HOST, 'old'))
     transport._resolved[(TEST_HOST, 80)] = records(80)
@@ -1128,7 +1327,7 @@ def test_transport_replaces_its_process_before_the_first_close(tmp_path, monkeyp
     cache = AddressCache(tmp_path / 'addresses.json')
     transport = AddressTransport(cache, lambda _host, _port: records(80))
     transport._transports['old'] = FakeTransport(None, [], 'old')
-    transport._active_transports['old'] = 1
+    transport._active_transports['old'] = {object()}
     transport._evict_transports.add('old')
     transport._failed.add((TEST_HOST, 'old'))
     transport._resolved[(TEST_HOST, 80)] = records(80)
@@ -1570,7 +1769,7 @@ def test_transport_rearms_a_preserved_retryable_response_deadline(tmp_path, monk
         (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, TEST_HOST, ('192.0.2.2', 80)),
     ])
     attempts: List[str] = []
-    monkeypatch.setattr(transport, '_transport', fake_transport({
+    monkeypatch.setattr(transport, '_create_transport', fake_transport({
         '192.0.2.1': FakeTransport(None, attempts, '192.0.2.1', status=503),
         '192.0.2.2': FakeTransport(httpx.ConnectTimeout('headers stalled'), attempts, '192.0.2.2'),
     }))
@@ -1592,7 +1791,7 @@ def test_transport_closes_response_when_post_header_inspection_fails(tmp_path, m
     transport = AddressTransport(cache, lambda _host, _port: records(80))
     attempts: List[str] = []
     first = FakeTransport(None, attempts, '127.0.0.1')
-    monkeypatch.setattr(transport, '_transport', fake_transport({'127.0.0.1': first}))
+    monkeypatch.setattr(transport, '_create_transport', fake_transport({'127.0.0.1': first}))
     monkeypatch.setattr(addresses_module, '_response_deadline_stream', lambda _response: (_ for _ in ()).throw(RuntimeError('inspection failed')))
     with pytest.raises(RuntimeError, match='inspection failed'):
         transport.handle_request(httpx.Request('GET', 'http://api.mutacomp.test/v1'))
@@ -1619,7 +1818,7 @@ def test_transport_closes_wrapped_response_when_extension_setup_fails(tmp_path, 
             return response
 
     first = ExtensionFailTransport(None, attempts, '127.0.0.1')
-    monkeypatch.setattr(transport, '_transport', fake_transport({'127.0.0.1': first}))
+    monkeypatch.setattr(transport, '_create_transport', fake_transport({'127.0.0.1': first}))
     released = []
     original_release = transport._release_transport
     monkeypatch.setattr(transport, '_release_transport', lambda key: (released.append(key), original_release(key)))
@@ -1628,7 +1827,7 @@ def test_transport_closes_wrapped_response_when_extension_setup_fails(tmp_path, 
         transport.handle_request(httpx.Request('GET', 'http://api.mutacomp.test/v1'))
     assert first.responses[0].is_closed
     assert transport._active_transports == {}
-    assert released == [key]
+    assert [slot[0] for slot in released] == [key]
     transport.close()
 
 
@@ -1738,6 +1937,30 @@ def test_address_backend_closes_a_socket_after_an_unexpected_error(monkeypatch):
     assert closed == [True]
 
 
+def test_interrupted_socket_registration_closes_descriptor(monkeypatch):
+    """Retain a registration error before the new socket enters the pool.
+
+    Interrupt after inserting the weak reference. A traceback keeps the
+    socket object alive, so only explicit cleanup can close the descriptor.
+    """
+    sockets = []
+    register = addresses_module._sockets.add
+
+    def interrupt(sock):
+        register(sock)
+        sockets.append(sock)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(addresses_module._sockets, 'add', interrupt)
+    try:
+        with pytest.raises(KeyboardInterrupt) as caught:
+            AddressBackend(records(80)[0]).connect_tcp(TEST_HOST, 80)
+        assert caught.value.__traceback__ is not None
+        assert sockets[0].fileno() == -1
+    finally:
+        sockets[0].close()
+
+
 def test_address_backend_maps_socket_creation_failure(monkeypatch):
     def broken_socket(*_args):
         raise OSError(97, 'address family not supported')
@@ -1751,7 +1974,7 @@ def test_transport_marks_a_partially_read_body_as_failed(tmp_path, monkeypatch):
     cache = AddressCache(tmp_path / 'addresses.json')
     transport = AddressTransport(cache, lambda _host, _port: records(80))
     attempts: List[str] = []
-    monkeypatch.setattr(transport, '_transport', fake_transport({
+    monkeypatch.setattr(transport, '_create_transport', fake_transport({
         '127.0.0.1': FakeTransport(None, attempts, '127.0.0.1'),
     }))
     response = transport.handle_request(httpx.Request('GET', 'http://api.mutacomp.test/v1'))
@@ -1767,7 +1990,7 @@ def test_transport_does_not_cache_an_unread_response_with_required_body(tmp_path
     cache = AddressCache(tmp_path / 'addresses.json')
     transport = AddressTransport(cache, lambda _host, _port: records(80))
     attempts: List[str] = []
-    monkeypatch.setattr(transport, '_transport', fake_transport({
+    monkeypatch.setattr(transport, '_create_transport', fake_transport({
         '127.0.0.1': FakeTransport(None, attempts, '127.0.0.1'),
     }))
     response = transport.handle_request(httpx.Request('GET', 'http://api.mutacomp.test/v1'))
@@ -1782,7 +2005,7 @@ def test_transport_caches_an_unread_response_when_its_body_is_skipped(tmp_path, 
     cache = AddressCache(tmp_path / 'addresses.json')
     transport = AddressTransport(cache, lambda _host, _port: records(80))
     attempts: List[str] = []
-    monkeypatch.setattr(transport, '_transport', fake_transport({
+    monkeypatch.setattr(transport, '_create_transport', fake_transport({
         '127.0.0.1': FakeTransport(None, attempts, '127.0.0.1'),
     }))
     request = httpx.Request('GET', 'http://api.mutacomp.test/v1')
@@ -1795,33 +2018,63 @@ def test_transport_caches_an_unread_response_when_its_body_is_skipped(tmp_path, 
     transport.close()
 
 
-def test_transport_acquire_recovers_after_concurrent_eviction(tmp_path, monkeypatch):
-    first = (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, TEST_HOST, ('192.0.2.1', 80))
-    transport = AddressTransport(AddressCache(tmp_path / 'addresses.json'), lambda _host, _port: [first])
-    key = transport._transport_key(TEST_HOST, first)
-    orphan = transport._transport(first, TEST_HOST)
-    transport._transports.pop(key)
-    monkeypatch.setattr(transport, '_transport', lambda _record, _host: orphan)
-    selected, selected_key = transport._acquire_transport(first, TEST_HOST)
-    assert selected_key == key
-    assert selected is not orphan
-    assert transport._transports[key] is selected
-    assert transport._active_transports[key] == 1
-    transport._evict_transports.add(key)
-    transport._release_transport(key)
-    assert transport._active_transports == {}
-    assert key not in transport._transports
-    transport.close()
+def test_acquisition_registers_before_a_concurrent_dns_refresh(tmp_path, monkeypatch):
+    """Run DNS eviction at the first unlock after choosing a pool.
+
+    The request must already own the pool at that point. Its final release
+    must close the stale pool exactly once without creating a replacement.
+    """
+    first, second = records(80, 81)
+    transport = AddressTransport(AddressCache(tmp_path / 'addresses.json'), lambda *_: [second])
+    slot = (transport._transport_key(TEST_HOST, first), object())
+    lock = transport._lock
+    closed = []
+    create = transport._create_transport
+
+    def track(record):
+        pool = create(record)
+        close = pool.close
+        monkeypatch.setattr(pool, 'close', lambda: (closed.append(pool), close()))
+        return pool
+
+    class RefreshOnUnlock:
+        def __enter__(self):
+            lock.acquire()
+
+        def __exit__(self, *_):
+            lock.release()
+            transport._lock = lock
+            transport._resolve(TEST_HOST, 80)
+
+    monkeypatch.setattr(transport, '_create_transport', track)
+    transport._lock = RefreshOnUnlock()
+    with closing(transport):
+        pool = transport._acquire_transport(first, slot)
+        assert not closed
+        assert transport._transports[slot[0]] is pool
+        transport._release_transport(slot)
+        assert closed == [pool]
+        assert not transport._active_transports
+        assert not transport._transports
+
+
+def idle_pool(transport, record, host):
+    """Warm an address pool without leaving a request registered."""
+    slot = (transport._transport_key(host, record), object())
+    pool = transport._acquire_transport(record, slot)
+    transport._release_transport(slot)
+    return pool
 
 
 def test_transport_reuses_and_closes_per_address_pools(tmp_path, monkeypatch):
+    """Reuse an idle pool only for the same address and close it once on shutdown."""
     first = (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, TEST_HOST, ('192.0.2.1', 80))
     second = (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, TEST_HOST, ('192.0.2.2', 80))
     transport = AddressTransport(AddressCache(tmp_path / 'addresses.json'), lambda _host, _port: [first, second])
     transport._resolve(TEST_HOST, 80)
-    pool = transport._transport(first, TEST_HOST)
-    assert transport._transport(first, TEST_HOST) is pool
-    assert transport._transport(second, TEST_HOST) is not pool
+    pool = idle_pool(transport, first, TEST_HOST)
+    assert idle_pool(transport, first, TEST_HOST) is pool
+    assert idle_pool(transport, second, TEST_HOST) is not pool
     closed = []
     original_close = pool.close
     monkeypatch.setattr(pool, 'close', lambda: (closed.append(pool), original_close()))
@@ -1833,31 +2086,34 @@ def test_transport_reuses_and_closes_per_address_pools(tmp_path, monkeypatch):
 
 
 def test_transport_evicts_removed_address_pools_and_defers_active_ones(tmp_path, monkeypatch):
+    """Duplicate release of an interrupted request cannot evict another active user's pool."""
     first = (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, TEST_HOST, ('192.0.2.1', 80))
     second = (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, TEST_HOST, ('192.0.2.2', 80))
     current = [first]
     transport = AddressTransport(AddressCache(tmp_path / 'addresses.json'), lambda _host, _port: list(current))
     transport._resolve(TEST_HOST, 80)
-    first_pool = transport._transport(first, TEST_HOST)
-    other_pool = transport._transport(first, 'other.example')
+    first_pool = idle_pool(transport, first, TEST_HOST)
+    other_pool = idle_pool(transport, first, 'other.example')
     first_key = transport._transport_key(TEST_HOST, first)
     closed = []
     original_first_close = first_pool.close
     monkeypatch.setattr(first_pool, 'close', lambda: (closed.append(first_key), original_first_close()))
     transport._resolve(TEST_HOST, 80)
 
-    transport._active_transports[first_key] = 2
+    one, two = object(), object()
+    transport._active_transports[first_key] = {one, two}
     current[:] = [second]
     transport._resolve(TEST_HOST, 80)
     assert first_key in transport._transports
     assert not closed
-    transport._release_transport(first_key)
+    transport._release_transport((first_key, one))
+    transport._release_transport((first_key, one))
     assert first_key in transport._transports
-    transport._release_transport(first_key)
+    transport._release_transport((first_key, two))
     assert first_key not in transport._transports
     assert closed == [first_key]
 
-    second_pool = transport._transport(second, TEST_HOST)
+    second_pool = idle_pool(transport, second, TEST_HOST)
     second_key = transport._transport_key(TEST_HOST, second)
     original_second_close = second_pool.close
     monkeypatch.setattr(second_pool, 'close', lambda: (closed.append(second_key), original_second_close()))
@@ -1892,7 +2148,7 @@ def test_transport_reduces_connect_budget_after_an_unsent_failure(failure, tmp_p
     attempts: List[str] = []
     first = FakeTransport(failure, attempts, '192.0.2.1')
     second = FakeTransport(None, attempts, '192.0.2.2')
-    monkeypatch.setattr(transport, '_transport', fake_transport({'192.0.2.1': first, '192.0.2.2': second}))
+    monkeypatch.setattr(transport, '_create_transport', fake_transport({'192.0.2.1': first, '192.0.2.2': second}))
     ticks = iter((0.0, 0.1, 0.1))
     monkeypatch.setattr(addresses_module.time, 'perf_counter', lambda: next(ticks, 0.1))
     request = httpx.Request('GET', 'http://api.mutacomp.test/v1', extensions={'timeout': {'connect': 1.0}})
@@ -1924,7 +2180,7 @@ def test_transport_reuses_resolved_addresses_when_dns_temporarily_fails(failure,
 
     transport = AddressTransport(cache, resolver)
     attempts: List[str] = []
-    monkeypatch.setattr(transport, '_transport', fake_transport({
+    monkeypatch.setattr(transport, '_create_transport', fake_transport({
         '192.0.2.1': FakeTransport(httpx.ConnectError('refused'), attempts, '192.0.2.1'),
         '192.0.2.2': FakeTransport(None, attempts, '192.0.2.2'),
     }))
@@ -1985,7 +2241,7 @@ class FakeTransport:
 
 
 def fake_transport(addresses: Dict[str, FakeTransport]):
-    def select(record, _host):
+    def select(record):
         return addresses[record[4][0]]
     return select
 
@@ -2020,7 +2276,7 @@ def test_transport_replays_a_safe_request_body_after_a_retryable_response(tmp_pa
     ])
     attempts: List[str] = []
     bodies: List[bytes] = []
-    monkeypatch.setattr(transport, '_transport', fake_transport({
+    monkeypatch.setattr(transport, '_create_transport', fake_transport({
         '192.0.2.1': BodyTransport(None, attempts, '192.0.2.1', bodies, status=503),
         '192.0.2.2': BodyTransport(None, attempts, '192.0.2.2', bodies),
     }))
@@ -2039,7 +2295,7 @@ def test_transport_uses_the_cached_address_first(tmp_path, monkeypatch):
         (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, TEST_HOST, ('192.0.2.2', 80)),
     ])
     attempts: List[str] = []
-    monkeypatch.setattr(transport, '_transport', fake_transport({
+    monkeypatch.setattr(transport, '_create_transport', fake_transport({
         '192.0.2.1': FakeTransport(httpx.ConnectError('refused'), attempts, '192.0.2.1'),
         '192.0.2.2': FakeTransport(None, attempts, '192.0.2.2'),
     }))
@@ -2058,7 +2314,7 @@ def test_transport_caches_every_2xx_status(status, tmp_path, monkeypatch):
         (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, TEST_HOST, ('192.0.2.2', 80)),
     ])
     attempts: List[str] = []
-    monkeypatch.setattr(transport, '_transport', fake_transport({
+    monkeypatch.setattr(transport, '_create_transport', fake_transport({
         '192.0.2.1': FakeTransport(None, attempts, '192.0.2.1', status=status),
         '192.0.2.2': FakeTransport(None, attempts, '192.0.2.2'),
     }))
@@ -2079,7 +2335,7 @@ def test_transport_retries_unsent_errors_for_posts_and_skips_failed_addresses_on
         (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, TEST_HOST, ('192.0.2.2', 80)),
     ])
     attempts: List[str] = []
-    monkeypatch.setattr(transport, '_transport', fake_transport({
+    monkeypatch.setattr(transport, '_create_transport', fake_transport({
         '192.0.2.1': FakeTransport(failure, attempts, '192.0.2.1'),
         '192.0.2.2': FakeTransport(None, attempts, '192.0.2.2'),
     }))
@@ -2105,7 +2361,7 @@ def test_transport_preserves_connect_budget_after_a_read_failure(tmp_path, monke
     attempts: List[str] = []
     first = FakeTransport(httpx.ReadTimeout('headers timed out'), attempts, '192.0.2.1')
     second = FakeTransport(None, attempts, '192.0.2.2')
-    monkeypatch.setattr(transport, '_transport', fake_transport({
+    monkeypatch.setattr(transport, '_create_transport', fake_transport({
         '192.0.2.1': first,
         '192.0.2.2': second,
     }))
@@ -2122,7 +2378,7 @@ def test_transport_does_not_cache_non_success_responses(status, tmp_path, monkey
     cache = AddressCache(tmp_path / 'addresses.json')
     transport = AddressTransport(cache, lambda _host, _port: records(80))
     attempts: List[str] = []
-    monkeypatch.setattr(transport, '_transport', fake_transport({
+    monkeypatch.setattr(transport, '_create_transport', fake_transport({
         '127.0.0.1': FakeTransport(None, attempts, '127.0.0.1', status=status),
     }))
     response = transport.handle_request(httpx.Request('GET', 'http://api.mutacomp.test/v1'))
@@ -2134,21 +2390,35 @@ def test_transport_does_not_cache_non_success_responses(status, tmp_path, monkey
     transport.close()
 
 
-def test_transport_clears_failure_after_a_complete_non_success_body(tmp_path, monkeypatch):
-    cache = AddressCache(tmp_path / 'addresses.json')
-    transport = AddressTransport(cache, lambda _host, _port: records(80))
-    attempts: List[str] = []
+@pytest.mark.parametrize('defer', [False, True])
+@pytest.mark.parametrize(('status', 'failed', 'preferred'), [
+    (200, False, ALIVE_ADDRESS),
+    (404, False, None),
+    (503, True, None),
+])
+def test_completed_response_address_policy(status, failed, preferred, defer, monkeypatch):
+    """Retry a previously failed address and consume the entire response.
+
+    A definitive error proves the address works but only success may cache it.
+    A deferred API response must await confirmation even after its slot is free.
+    """
     record = records(80)[0]
+    transport = AddressTransport(AddressCache(), lambda *_: [record])
     transport._failed.add((TEST_HOST, address_key(record)))
-    monkeypatch.setattr(transport, '_ordered', lambda _host, _port: [record])
-    monkeypatch.setattr(transport, '_transport', fake_transport({
-        '127.0.0.1': FakeTransport(None, attempts, '127.0.0.1', status=404),
-    }))
-    response = transport.handle_request(httpx.Request('GET', 'http://api.mutacomp.test/v1'))
-    assert response.read() == b'{}'
-    assert transport._failed == set()
-    assert cache.preferred(TEST_HOST) is None
-    transport.close()
+    monkeypatch.setattr(transport, '_ordered', lambda *_: [record])
+    monkeypatch.setattr(transport, '_create_transport', lambda *_: FakeTransport(None, [], ALIVE_ADDRESS, status))
+    request = httpx.Request('GET', 'http://api.mutacomp.test/v1')
+    request.extensions[addresses_module.DEFER_FINISH_EXTENSION] = defer
+    with closing(transport):
+        response = transport.handle_request(request)
+        assert response.read() == b'{}'
+        assert not transport._active_transports
+        if defer:
+            assert transport._failed
+            assert transport.cache.preferred(TEST_HOST) is None
+            addresses_module.finish_address_response(response, True)
+        assert bool(transport._failed) is failed
+        assert transport.cache.preferred(TEST_HOST) == preferred
 
 
 def test_transport_preserves_a_retryable_response_before_a_connect_error(tmp_path, monkeypatch):
@@ -2158,7 +2428,7 @@ def test_transport_preserves_a_retryable_response_before_a_connect_error(tmp_pat
         (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, TEST_HOST, ('192.0.2.2', 80)),
     ])
     attempts: List[str] = []
-    monkeypatch.setattr(transport, '_transport', fake_transport({
+    monkeypatch.setattr(transport, '_create_transport', fake_transport({
         '192.0.2.1': FakeTransport(None, attempts, '192.0.2.1', status=503),
         '192.0.2.2': FakeTransport(httpx.ConnectError('refused'), attempts, '192.0.2.2'),
     }))
@@ -2179,7 +2449,7 @@ def test_transport_tries_the_next_address_after_a_retryable_response(status, tmp
     attempts: List[str] = []
     first = FakeTransport(None, attempts, '192.0.2.1', status=status)
     second = FakeTransport(None, attempts, '192.0.2.2')
-    monkeypatch.setattr(transport, '_transport', fake_transport({'192.0.2.1': first, '192.0.2.2': second}))
+    monkeypatch.setattr(transport, '_create_transport', fake_transport({'192.0.2.1': first, '192.0.2.2': second}))
     response = transport.handle_request(httpx.Request('GET', 'http://api.mutacomp.test/v1'))
     assert response.read() == b'{}'
     assert attempts == ['192.0.2.1', '192.0.2.2']
@@ -2200,7 +2470,7 @@ def test_transport_closes_a_superseded_retryable_response(tmp_path, monkeypatch)
     first = FakeTransport(None, attempts, '192.0.2.1', status=503)
     second = FakeTransport(None, attempts, '192.0.2.2', status=503)
     third = FakeTransport(None, attempts, '192.0.2.3')
-    monkeypatch.setattr(transport, '_transport', fake_transport({
+    monkeypatch.setattr(transport, '_create_transport', fake_transport({
         '192.0.2.1': first, '192.0.2.2': second, '192.0.2.3': third,
     }))
     response = transport.handle_request(httpx.Request('GET', 'http://api.mutacomp.test/v1'))
@@ -2220,7 +2490,7 @@ def test_transport_closes_a_retryable_response_before_a_non_retryable_one(tmp_pa
     attempts: List[str] = []
     first = FakeTransport(None, attempts, '192.0.2.1', status=503)
     second = FakeTransport(None, attempts, '192.0.2.2', status=404)
-    monkeypatch.setattr(transport, '_transport', fake_transport({'192.0.2.1': first, '192.0.2.2': second}))
+    monkeypatch.setattr(transport, '_create_transport', fake_transport({'192.0.2.1': first, '192.0.2.2': second}))
     response = transport.handle_request(httpx.Request('GET', 'http://api.mutacomp.test/v1'))
     assert response.status_code == 404
     assert first.responses[0].is_closed
@@ -2242,7 +2512,7 @@ def test_transport_marks_an_aborted_non_success_body_as_failed(tmp_path, monkeyp
             self.attempts.append(self.name)
             return httpx.Response(404, stream=BrokenStream())
 
-    monkeypatch.setattr(transport, '_transport', fake_transport({
+    monkeypatch.setattr(transport, '_create_transport', fake_transport({
         '127.0.0.1': BrokenTransport(None, attempts, '127.0.0.1'),
     }))
     response = transport.handle_request(httpx.Request('GET', 'http://api.mutacomp.test/v1'))
@@ -2262,7 +2532,7 @@ def test_transport_closes_a_held_response_before_an_unexpected_error(tmp_path, m
     attempts: List[str] = []
     first = FakeTransport(None, attempts, '192.0.2.1', status=503)
     second = FakeTransport(RuntimeError('unexpected'), attempts, '192.0.2.2')
-    monkeypatch.setattr(transport, '_transport', fake_transport({'192.0.2.1': first, '192.0.2.2': second}))
+    monkeypatch.setattr(transport, '_create_transport', fake_transport({'192.0.2.1': first, '192.0.2.2': second}))
     with pytest.raises(RuntimeError):
         transport.handle_request(httpx.Request('GET', 'http://api.mutacomp.test/v1'))
     assert first.responses[0].is_closed
@@ -2275,7 +2545,7 @@ def test_transport_defers_cache_persistence_until_close(tmp_path, monkeypatch):
     cache = AddressCache(path)
     transport = AddressTransport(cache, lambda _host, _port: records(80))
     attempts: List[str] = []
-    monkeypatch.setattr(transport, '_transport', fake_transport({
+    monkeypatch.setattr(transport, '_create_transport', fake_transport({
         '127.0.0.1': FakeTransport(None, attempts, '127.0.0.1'),
     }))
     response = transport.handle_request(httpx.Request('GET', 'http://api.mutacomp.test/v1'))
@@ -2286,7 +2556,52 @@ def test_transport_defers_cache_persistence_until_close(tmp_path, monkeypatch):
     assert path.exists()
 
 
+@pytest.mark.parametrize('outcome', ['success', 'lost', 'oversize', 'unconfirmed'])
+def test_fragmented_reply_releases_buffer_and_reports_read_outcome(outcome, monkeypatch):
+    """Hand off the original bytes and close the buffer even on a retained error.
+
+    Feed a full binary frame through HTTPX, then optionally fail at EOF or
+    send one extra byte. Record the address callback from _read_reply only.
+    """
+    class Buffer(BytesIO):
+        result = None
+
+        def getvalue(self):
+            self.result = super().getvalue()
+            return self.result
+
+    class Parts(httpx.SyncByteStream):
+        def __iter__(self):
+            for start in range(0, len(frame), 65536):
+                yield frame[start:start + 65536]
+            if outcome == 'lost':
+                raise httpx.ReadError('connection closed')
+            if outcome != 'success':
+                yield b'x'
+
+    buffer = Buffer()
+    monkeypatch.setattr(api_module, 'BytesIO', lambda: buffer, raising=False)
+    frame = b'B' + bytes(range(256)) * 2048
+    finished = []
+    response = httpx.Response(200, stream=Parts())
+    response.extensions[addresses_module.ADDRESS_FINISH_EXTENSION] = finished.append
+    with closing(API(Settings(), 'test-token')) as api, closing(response):
+        if outcome == 'success':
+            body = api._read_reply(response, time.perf_counter(), len(frame))
+            assert body == frame
+            assert body is buffer.result
+        else:
+            expected = {'lost': httpx.ReadError, 'oversize': ProtocolError, 'unconfirmed': UnconfirmedResponseError}
+            key = 'receipt' if outcome == 'unconfirmed' else None
+            with pytest.raises(expected[outcome]) as error:
+                api._read_reply(response, time.perf_counter(), len(frame), key)
+            assert type(error.value) is expected[outcome]
+        assert buffer.closed
+        assert finished == [outcome == 'success']
+
+
 def test_delayed_eof_timeout_does_not_cache_the_slow_address(tmp_path, monkeypatch):
+    """Delay EOF past the body budget and verify the next call prefers another address."""
     cache = AddressCache(tmp_path / 'addresses.json')
     transport = AddressTransport(cache, lambda _host, _port: [
         (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, TEST_HOST, ('192.0.2.1', 80)),
@@ -2304,7 +2619,7 @@ def test_delayed_eof_timeout_does_not_cache_the_slow_address(tmp_path, monkeypat
             self.attempts.append(self.name)
             return httpx.Response(200, stream=DelayedEnd())
 
-    monkeypatch.setattr(transport, '_transport', fake_transport({
+    monkeypatch.setattr(transport, '_create_transport', fake_transport({
         '192.0.2.1': SlowTransport(None, attempts, '192.0.2.1'),
         '192.0.2.2': FakeTransport(None, attempts, '192.0.2.2'),
     }))
@@ -2312,9 +2627,8 @@ def test_delayed_eof_timeout_does_not_cache_the_slow_address(tmp_path, monkeypat
     request.extensions[addresses_module.DEFER_FINISH_EXTENSION] = True
     response = transport.handle_request(request)
     now = time.perf_counter()
-    receipt = api_module.Reply(b'', {}, now, now, now, now)
     with closing(API(Settings(request_timeout=0.1), 'valid-token', cache=cache)) as api, closing(response), pytest.raises(ServerUnavailableError):
-        api._read_reply(response, receipt, 1024)
+        api._read_reply(response, now, 1024)
     assert cache.preferred(TEST_HOST) is None
     assert attempts == ['192.0.2.1']
     assert transport._failed == {(TEST_HOST, repr(('192.0.2.1', 80)))}
@@ -2343,7 +2657,7 @@ def test_transport_marks_a_failed_body_read_for_the_next_attempt(tmp_path, monke
             self.attempts.append(self.name)
             return httpx.Response(200, stream=BrokenStream())
 
-    monkeypatch.setattr(transport, '_transport', fake_transport({
+    monkeypatch.setattr(transport, '_create_transport', fake_transport({
         '192.0.2.1': BrokenTransport(None, attempts, '192.0.2.1'),
         '192.0.2.2': FakeTransport(None, attempts, '192.0.2.2'),
     }))
@@ -2369,7 +2683,7 @@ def test_transport_returns_a_retryable_response_for_an_unsafe_method(method, sta
         (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, TEST_HOST, ('192.0.2.2', 80)),
     ])
     attempts: List[str] = []
-    monkeypatch.setattr(transport, '_transport', fake_transport({
+    monkeypatch.setattr(transport, '_create_transport', fake_transport({
         '192.0.2.1': FakeTransport(None, attempts, '192.0.2.1', status=status),
         '192.0.2.2': FakeTransport(None, attempts, '192.0.2.2'),
     }))
@@ -2391,7 +2705,7 @@ def test_transport_does_not_retry_an_uncertain_unsafe_request(method, failure, t
         (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, TEST_HOST, ('192.0.2.2', 80)),
     ])
     attempts: List[str] = []
-    monkeypatch.setattr(transport, '_transport', fake_transport({
+    monkeypatch.setattr(transport, '_create_transport', fake_transport({
         '192.0.2.1': FakeTransport(failure, attempts, '192.0.2.1'),
         '192.0.2.2': FakeTransport(None, attempts, '192.0.2.2'),
     }))
@@ -2411,7 +2725,7 @@ def test_transport_fails_over_safe_methods_after_a_retryable_response(method, tm
         (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, TEST_HOST, ('192.0.2.2', 80)),
     ])
     attempts: List[str] = []
-    monkeypatch.setattr(transport, '_transport', fake_transport({
+    monkeypatch.setattr(transport, '_create_transport', fake_transport({
         '192.0.2.1': FakeTransport(None, attempts, '192.0.2.1', status=503),
         '192.0.2.2': FakeTransport(None, attempts, '192.0.2.2'),
     }))
@@ -2431,7 +2745,7 @@ def test_transport_uses_the_default_port_for_each_scheme(scheme, port, tmp_path,
 
     transport = AddressTransport(AddressCache(tmp_path / 'addresses.json'), resolver)
     attempts: List[str] = []
-    monkeypatch.setattr(transport, '_transport', fake_transport({
+    monkeypatch.setattr(transport, '_create_transport', fake_transport({
         ALIVE_ADDRESS: FakeTransport(None, attempts, ALIVE_ADDRESS),
     }))
     response = transport.handle_request(httpx.Request('GET', f'{scheme}://api.mutacomp.test/v1'))
@@ -2441,6 +2755,7 @@ def test_transport_uses_the_default_port_for_each_scheme(scheme, port, tmp_path,
 
 
 def test_transport_uses_secure_http_transport_defaults(tmp_path, monkeypatch):
+    """Check the HTTPX constructor arguments used when acquiring a new pool."""
     created = []
     original = httpx.HTTPTransport
 
@@ -2451,7 +2766,7 @@ def test_transport_uses_secure_http_transport_defaults(tmp_path, monkeypatch):
 
     monkeypatch.setattr(addresses_module.httpx, 'HTTPTransport', SpyTransport)
     transport = AddressTransport(AddressCache(tmp_path / 'addresses.json'), lambda _host, _port: records(80))
-    transport._transport(records(80)[0], TEST_HOST)
+    idle_pool(transport, records(80)[0], TEST_HOST)
     assert created
     assert created[0].get('trust_env') is False
     assert created[0].get('verify') is not False
@@ -2462,7 +2777,7 @@ def test_transport_marks_non_retryable_responses_without_failing_the_address(tmp
     cache = AddressCache(tmp_path / 'addresses.json')
     transport = AddressTransport(cache, lambda _host, _port: records(80))
     attempts: List[str] = []
-    monkeypatch.setattr(transport, '_transport', fake_transport({
+    monkeypatch.setattr(transport, '_create_transport', fake_transport({
         '127.0.0.1': FakeTransport(None, attempts, '127.0.0.1', status=404),
     }))
     response = transport.handle_request(httpx.Request('POST', 'http://api.mutacomp.test/v1'))
@@ -2484,7 +2799,7 @@ def test_transport_clears_only_the_answering_failed_address(tmp_path, monkeypatc
     transport = AddressTransport(cache, lambda _host, _port: [first, second])
     transport._failed.add((TEST_HOST, address_key(second)))
     attempts: List[str] = []
-    monkeypatch.setattr(transport, '_transport', fake_transport({
+    monkeypatch.setattr(transport, '_create_transport', fake_transport({
         '192.0.2.1': FakeTransport(httpx.ConnectError('refused'), attempts, '192.0.2.1'),
         '192.0.2.2': FakeTransport(None, attempts, '192.0.2.2'),
     }))
@@ -2505,7 +2820,7 @@ def test_transport_recovers_a_previously_failed_address(tmp_path, monkeypatch):
     attempts: List[str] = []
     first = FakeTransport(httpx.ConnectError('refused'), attempts, '192.0.2.1')
     second = FakeTransport(httpx.ConnectError('refused'), attempts, '192.0.2.2')
-    monkeypatch.setattr(transport, '_transport', fake_transport({'192.0.2.1': first, '192.0.2.2': second}))
+    monkeypatch.setattr(transport, '_create_transport', fake_transport({'192.0.2.1': first, '192.0.2.2': second}))
     with pytest.raises(httpx.ConnectError):
         transport.handle_request(httpx.Request('GET', 'http://api.mutacomp.test/v1'))
     assert len(transport._failed) == 2
@@ -2546,3 +2861,401 @@ def test_transport_handles_resolution_failures_and_exhausted_budget(tmp_path):
     request = httpx.Request('GET', 'http://api.mutacomp.test/v1', extensions={'timeout': {'connect': 0.0}})
     with pytest.raises(httpx.ConnectTimeout, match='connect budget'):
         exhausted.handle_request(request)
+
+
+@pytest.mark.parametrize('elapsed', [0.75, 1.0])
+def test_provisioning_deadline_covers_all_addresses(tmp_path, monkeypatch, elapsed):
+    """A retryable offer response uses the same budget across all IPs.
+
+    Advance the clock inside the first address. A second address gets at most
+    the remaining quarter second, or no request when the budget is gone.
+    """
+    now = [100.0]
+    monkeypatch.setattr(time, 'perf_counter', lambda: now[0])
+    attempts = []
+
+    class SlowAddress(FakeTransport):
+        def handle_request(self, request):
+            now[0] += elapsed
+            return super().handle_request(request)
+
+    def resolve(host, port):
+        return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, host, (ip, port)) for ip in peers]
+
+    peers = {
+        '192.0.2.1': SlowAddress(None, attempts, 'first', status=503),
+        '192.0.2.2': FakeTransport(None, attempts, 'second'),
+    }
+    with closing(API(Settings(), 'token', resolver=resolve, cache=AddressCache(tmp_path / 'addresses.json'))) as api:
+        monkeypatch.setattr(api._client._transport, '_create_transport', fake_transport(peers))
+        if elapsed < 1:
+            api.request('GET', 'offer', deadline=101, attempts=1)
+            assert peers['192.0.2.2'].connect_timeouts == [0.25]
+        else:
+            with pytest.raises(ServerUnavailableError):
+                api.request('GET', 'offer', deadline=101, attempts=1)
+            assert attempts == ['first']
+
+
+@pytest.mark.parametrize('boundary', ['resolver', '_ordered', '_create_transport', '_acquire_transport'])
+def test_relay_cannot_reopen_a_closed_connection_pool(boundary, auth_server, monkeypatch):
+    """Pause a relay GET around DNS and pool acquisition, then close its API.
+
+    HTTPX can still use a pool after close. Inspect both the transport map
+    and the actual keep-alive connections once the worker has exited.
+    During construction the worker holds the pool lock, so initiate close
+    on another thread before allowing acquisition to finish.
+    """
+    paused, resume = threading.Event(), threading.Event()
+    monkeypatch.setattr(auth_server.server.RequestHandlerClass, 'protocol_version', 'HTTP/1.1')
+    monkeypatch.setattr('mutacomp.channel._open_udp', lambda _api: (None, []))
+    api = API(settings(auth_server.port), 'token', resolver=lambda *_: records(auth_server.port), cache=AddressCache())
+    transport = api._client._transport
+    pools = []
+    create = transport._create_transport
+
+    def observe(record):
+        pool = create(record)
+        pools.append(pool)
+        return pool
+
+    def pause(*args):
+        value = operation(*args)
+        paused.set()
+        assert resume.wait(5)
+        return value
+
+    monkeypatch.setattr(transport, '_create_transport', observe)
+    operation = getattr(transport, boundary)
+    monkeypatch.setattr(transport, boundary, pause)
+    channel = Channel(api)
+    channel.transport = 'http'
+    channel._rx = 1
+    try:
+        assert channel.receive(0) is None
+        pending = channel._pending
+        assert paused.wait(3)
+        channel.close()
+        if boundary == '_create_transport':
+            closing_pool = threading.Event()
+            close = transport.close
+            monkeypatch.setattr(transport, 'close', lambda: (closing_pool.set(), close()))
+            with ThreadPoolExecutor(1) as executor:
+                closing_api = executor.submit(api.close)
+                assert closing_pool.wait(3)
+                resume.set()
+                closing_api.result(timeout=5)
+        else:
+            api.close()
+            resume.set()
+        pending.exception(timeout=5)
+        assert not transport._transports
+        assert not transport._active_transports
+        assert not transport._resolved
+        assert all(not pool._pool.connections for pool in pools)
+    finally:
+        resume.set()
+        channel.close()
+        api.close()
+        for pool in pools:
+            pool.close()
+
+
+@pytest.mark.parametrize(('stage', 'method', 'status'), [
+    ('close', 'GET', 200),
+    ('stream', 'GET', 200),
+    ('release', 'GET', 200),
+    ('close', 'GET', 503),
+    ('stream', 'GET', 503),
+    ('release', 'GET', 503),
+    ('cookies', 'GET', 200),
+    ('register', 'GET', 200),
+    ('register', 'GET', 403),
+    ('register', 'GET', 503),
+    ('register', 'DELETE', 503),
+])
+def test_interrupted_response_handoff_closes_active_pool(stage, method, status, auth_server, monkeypatch):
+    """An interrupted HTTPX handoff must not strand a connection after close.
+
+    Interrupt registration, cookie handling or automatic close after a full
+    read. HTTPX marks the response closed before releasing its stream.
+    Interrupt the underlying close before HTTPX enters httpcore. Check the
+    pool before API shutdown and reuse the same connection after a full read.
+    For a retryable status also interrupt the first address during failover.
+    Retain the traceback so collection cannot help.
+    """
+    handler = auth_server.server.RequestHandlerClass
+    send = handler.send_response
+    monkeypatch.setattr(handler, 'send_response', lambda self, _code: send(self, status))
+    pools = []
+
+    def interrupt(_cookies, _response):
+        pools.extend(transport._transports.values())
+        raise KeyboardInterrupt
+
+    if stage == 'register':
+        register = ExitStack.callback
+
+        def before_register(stack, callback, *args, **kwargs):
+            if isinstance(getattr(callback, '__self__', None), httpx.Response):
+                interrupt(None, callback.__self__)
+            return register(stack, callback, *args, **kwargs)
+
+        monkeypatch.setattr(ExitStack, 'callback', before_register)
+    elif stage == 'cookies':
+        monkeypatch.setattr(httpx.Cookies, 'extract_cookies', interrupt)
+    monkeypatch.setattr(auth_server.server.RequestHandlerClass, 'protocol_version', 'HTTP/1.1')
+    ports = [auth_server.port]
+    with ExitStack() as stack:
+        if status == 503 and stage in {'close', 'stream', 'release'}:
+            ports.append(stack.enter_context(closing(AuthServer())).port)
+        api = stack.enter_context(closing(API(settings(ports[0]), 'token', resolver=lambda *_: records(*ports), cache=AddressCache())))
+        transport = api._client._transport
+        if stage in {'close', 'stream', 'release'}:
+            target, name = {
+                'close': (addresses_module._ResultStream, 'close'),
+                'stream': (httpx._transports.default.ResponseStream, 'close'),
+                'release': (transport, '_release_transport'),
+            }[stage]
+            original = getattr(target, name)
+
+            def interrupt_once(*_args):
+                monkeypatch.setattr(target, name, original)
+                interrupt(None, None)
+
+            monkeypatch.setattr(target, name, interrupt_once)
+        with pytest.raises(KeyboardInterrupt) as caught:
+            api.request(method, 'auth/check')
+        assert all(not pool._pool._requests for pool in pools)
+        if stage == 'stream' and status == 200:
+            pool, = pools
+            connection, = pool._pool.connections
+            assert connection.is_idle()
+            api.request('GET', 'auth/check')
+            assert pool._pool.connections == [connection]
+    assert caught.value.__traceback__ is not None
+    assert len(pools) == len(ports)
+    assert not transport._active_transports
+    assert not transport._transports
+    assert all(not pool._pool.connections for pool in pools)
+
+
+def test_repeated_close_preserves_the_next_requests_deadline(auth_server, monkeypatch):
+    """An interrupted slot release must not reset a new HTTP/1.1 reader.
+
+    Start the next request as soon as the first connection returns to the
+    pool. Keep its response open while ExitStack retries the first close.
+    """
+    monkeypatch.setattr(auth_server.server.RequestHandlerClass, 'protocol_version', 'HTTP/1.1')
+    cleared, pending = [], []
+    clear = addresses_module._DeadlineStream.clear
+
+    def track(stream):
+        clear(stream)
+        cleared.append(stream)
+
+    with closing(API(settings(auth_server.port), 'token', resolver=lambda *_: records(auth_server.port), cache=AddressCache())) as api, ExitStack() as stack:
+        transport = api._client._transport
+        release = transport._release_transport
+
+        def interrupt(_slot):
+            monkeypatch.setattr(transport, '_release_transport', release)
+            request = api._client.build_request('GET', api.base_url + '/auth/check', timeout=5)
+            response = stack.enter_context(closing(api._client.send(request, stream=True)))
+            stream = response.extensions['network_stream']
+            assert stream is cleared[0]
+            pending.append((response, stream, stream.deadline, stream.request_written_at))
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(addresses_module._DeadlineStream, 'clear', track)
+        monkeypatch.setattr(transport, '_release_transport', interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            api.request('GET', 'auth/check')
+        (response, stream, deadline, written), = pending
+        assert written is not None
+        assert deadline > written
+        assert (stream.deadline, stream.request_written_at) == (deadline, written)
+        assert response.read() == AUTH_RESPONSE
+        assert not transport._active_transports
+
+
+@pytest.mark.parametrize('streaming', [False, True])
+def test_interrupted_acquisition_releases_only_its_own_slot(streaming, auth_server, monkeypatch):
+    """Interrupt a second request after its token was registered but before handoff.
+
+    Keep the traceback and a real HTTP/1.1 socket alive. An idle connection
+    must close with the API. An unfinished response owns its slot until read.
+    """
+    monkeypatch.setattr(auth_server.server.RequestHandlerClass, 'protocol_version', 'HTTP/1.1')
+    with closing(API(settings(auth_server.port), 'token', resolver=lambda *_: records(auth_server.port), cache=AddressCache())) as api:
+        request = api._client.build_request('GET', api.base_url + '/auth/check')
+        with closing(api._client.send(request, stream=True)) as response:
+            sock = response.extensions['network_stream'].get_extra_info('socket')
+            transport = api._client._transport
+            pool, = transport._transports.values()
+            if not streaming:
+                assert response.read() == AUTH_RESPONSE
+            assert sock.fileno() >= 0
+            acquire = transport._acquire_transport
+
+            def interrupt(*args):
+                acquire(*args)
+                raise KeyboardInterrupt
+
+            monkeypatch.setattr(transport, '_acquire_transport', interrupt)
+            with pytest.raises(KeyboardInterrupt) as caught:
+                api.request('GET', 'auth/check')
+            api.close()
+            if streaming:
+                assert sock.fileno() >= 0
+                assert response.read() == AUTH_RESPONSE
+            assert caught.value.__traceback__ is not None
+            assert sock.fileno() == -1
+            assert not transport._active_transports
+            assert not transport._transports
+            assert not pool._pool.connections
+
+
+@pytest.mark.skipif(not hasattr(os, 'fork'), reason='fork is required')
+@pytest.mark.filterwarnings('ignore:This process.*:DeprecationWarning')
+def test_child_closes_active_socket_after_parent_api_shutdown(auth_server, monkeypatch):
+    """A fork during an unfinished relay GET must not strand the inherited socket.
+
+    Keep a real HTTP/1.1 response open past API.close, as a polling worker
+    can do. The child has no such worker. The parent must still read the body.
+    """
+    monkeypatch.setattr(auth_server.server.RequestHandlerClass, 'protocol_version', 'HTTP/1.1')
+    with closing(API(settings(auth_server.port), 'token', resolver=lambda *_: records(auth_server.port), cache=AddressCache())) as api:
+        request = api._client.build_request('GET', api.base_url + '/auth/check')
+        with closing(api._client.send(request, stream=True)) as response:
+            sock = response.extensions['network_stream'].get_extra_info('socket')
+            api.close()
+            assert sock.fileno() >= 0
+            pid = os.fork()
+            if pid == 0:
+                try:
+                    api.close()
+                    os._exit(int(sock.fileno() >= 0))
+                except BaseException:  # noqa: BLE001 - report child errors to the parent.
+                    os._exit(2)
+            _, status = os.waitpid(pid, 0)
+            assert response.read() == AUTH_RESPONSE
+            assert status == 0
+        assert sock.fileno() == -1
+
+
+def test_inherited_stream_cleanup_is_independent_of_pool_state(monkeypatch):
+    """Exercise the child hook on platforms without fork too.
+
+    Retain an HTTP stream independently of its pool and check that closing
+    one broken stream cannot prevent disposal of a second descriptor.
+    """
+    class BrokenSocket:
+        def close(self):
+            raise OSError('socket already gone')
+
+    broken = BrokenSocket()
+    with socket.socket() as sock:
+        sockets = WeakSet([sock, broken])
+        monkeypatch.setattr(addresses_module, '_sockets', sockets)
+        addresses_module._close_inherited_streams()
+        assert sock.fileno() == -1
+        assert not sockets
+
+
+@pytest.mark.skipif(not hasattr(os, 'fork'), reason='fork is required')
+@pytest.mark.filterwarnings('ignore:This process.*:DeprecationWarning')
+@pytest.mark.parametrize('phase', ['connect', 'handshake'])
+def test_fork_releases_unfinished_http_connection(phase, auth_server, tls_server, monkeypatch):
+    """Fork while a background GET outlives API.close but has no pool entry yet.
+
+    Pause a real socket during connection setup. The child must close its copy
+    without interrupting the parent's HTTP or HTTPS request.
+    """
+    paused, resume = threading.Event(), threading.Event()
+    held = []
+    tls = phase == 'handshake'
+    port = tls_server.port if tls else auth_server.port
+    config = settings(port, request_timeout=10)
+    if tls:
+        config.api_url = f'https://{TEST_HOST}:{port}/v1'
+        trusted = ssl.create_default_context(cafile=str(CERTIFICATE))
+        original = httpx.HTTPTransport
+
+        class LocalTransport(original):
+            def __init__(self, **kwargs):
+                super().__init__(**{**kwargs, 'verify': trusted})
+
+        monkeypatch.setattr(addresses_module.httpx, 'HTTPTransport', LocalTransport)
+    owner, method = (ssl.SSLSocket, 'do_handshake') if tls else (socket.socket, 'connect')
+    operation = getattr(owner, method)
+
+    def hold(sock, *args, **kwargs):
+        if not tls:
+            operation(sock, *args, **kwargs)
+        if not tls or not sock.server_side:
+            held.append(sock)
+            paused.set()
+            assert resume.wait(6)
+        if tls:
+            operation(sock, *args, **kwargs)
+
+    monkeypatch.setattr(owner, method, hold)
+    with closing(API(config, 'token', resolver=lambda *_: records(port), cache=AddressCache())) as api, ThreadPoolExecutor(1) as worker:
+        pending = worker.submit(api.request, 'GET', 'auth/check')
+        try:
+            assert paused.wait(3)
+            api.close()
+            assert held[0].fileno() >= 0
+            pid = os.fork()
+            if pid == 0:
+                os._exit(int(held[0].fileno() >= 0))
+            _, status = os.waitpid(pid, 0)
+        finally:
+            resume.set()
+        assert pending.result(timeout=5).status_code == 200
+        assert status == 0
+        assert held[0].fileno() == -1
+
+
+@pytest.mark.parametrize('stage', ['last_reader', 'shutdown', 'refresh'])
+def test_interrupt_during_close_releases_retired_pools(stage, auth_server, monkeypatch):
+    """Keep a traceback across interruption at the first HTTP/1.1 pool close.
+
+    Exercise the final reader after shutdown, plus DNS eviction and shutdown
+    of two idle pools. Even a second pool must close before the interrupt escapes.
+    """
+    monkeypatch.setattr(auth_server.server.RequestHandlerClass, 'protocol_version', 'HTTP/1.1')
+    ports = [auth_server.port]
+    with closing(API(settings(ports[0]), 'token', resolver=lambda *_: records(*ports), cache=AddressCache())) as api:
+        transport = api._client._transport
+        request = api._client.build_request('GET', api.base_url + '/auth/check')
+        with closing(api._client.send(request, stream=True)) as response:
+            sock = response.extensions['network_stream'].get_extra_info('socket')
+            if stage == 'last_reader':
+                with ThreadPoolExecutor(1) as executor:
+                    executor.submit(api.close).result(timeout=5)
+                retire = response.read
+            else:
+                assert response.read() == AUTH_RESPONSE
+                idle_pool(transport, records(81)[0], TEST_HOST)
+                ports[:] = [82]
+                retire = api.close if stage == 'shutdown' else lambda: transport._resolve(TEST_HOST, auth_server.port)
+            pools = set(transport._transports.values())
+            closed = []
+            close = httpx.HTTPTransport.close
+
+            def interrupt_once(pool):
+                closed.append(pool)
+                if len(closed) == 1:
+                    raise KeyboardInterrupt
+                close(pool)
+
+            monkeypatch.setattr(httpx.HTTPTransport, 'close', interrupt_once)
+            assert sock.fileno() >= 0
+            with pytest.raises(KeyboardInterrupt) as caught:
+                retire()
+            assert caught.value.__traceback__ is not None
+            assert sock.fileno() == -1
+            assert set(closed[1:]) == pools
+            assert all(not pool._pool.connections for pool in pools)

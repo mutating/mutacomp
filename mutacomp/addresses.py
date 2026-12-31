@@ -1,5 +1,6 @@
 """Ordered DNS address failover with a preferred-address cache."""
 
+import contextlib
 import json
 import os
 import socket
@@ -7,8 +8,10 @@ import ssl
 import tempfile
 import threading
 import time
-from contextlib import suppress
+from contextlib import ExitStack, suppress
+from functools import partial
 from pathlib import Path
+from traceback import walk_tb
 from typing import (
     Callable,
     Dict,
@@ -21,11 +24,13 @@ from typing import (
     Union,
     cast,
 )
+from weakref import WeakSet
 
 import httpcore
 import httpx
 from httpcore._backends.sync import SyncStream
 
+_Slot = Tuple[str, object]
 AddressInfo = Tuple[int, int, int, str, Tuple[object, ...]]
 Resolver = Callable[[str, int], List[AddressInfo]]
 SocketOption = Union[Tuple[int, int, int], Tuple[int, int, Union[bytes, bytearray]], Tuple[int, int, None, int]]
@@ -35,6 +40,8 @@ RETRYABLE_STATUSES = frozenset((408, 425, 429))
 
 
 SKIP_BODY_EXTENSION = 'mutacomp_skip_body'
+DEADLINE_EXTENSION = 'mutacomp_deadline'
+HANDOFF_EXTENSION = 'mutacomp_response_cleanup'
 DEFER_FINISH_EXTENSION = 'mutacomp_defer_address_finish'
 ADDRESS_FINISH_EXTENSION = 'mutacomp_address_finish'
 
@@ -54,7 +61,6 @@ class _ResultStream(httpx.SyncByteStream):
         self.auto_finish = auto_finish
         self.deadline_stream = deadline_stream
         self.release_transport = release_transport
-        self.released_transport = False
         self.started = False
         self.completed = False
         self.finished = False
@@ -62,11 +68,13 @@ class _ResultStream(httpx.SyncByteStream):
     def _clear_deadline(self) -> None:
         if self.deadline_stream is not None:
             self.deadline_stream.clear()
+            # A retried close may run after the pool has reused the connection.
+            self.deadline_stream = None
 
     def _release_transport_slot(self) -> None:
-        if self.release_transport is not None and not self.released_transport:
-            self.released_transport = True
+        if self.release_transport is not None:
             self.release_transport()
+            self.release_transport = None
 
     def _finish(self, answered: bool) -> None:
         if not self.finished:
@@ -88,6 +96,7 @@ class _ResultStream(httpx.SyncByteStream):
         self.completed = True
 
     def close(self) -> None:
+        # Slot release may have succeeded even if HTTPX never reached httpcore.
         try:
             self._clear_deadline()
             self.stream.close()
@@ -317,6 +326,30 @@ def preferred_first(records: List[AddressInfo], preferred: Optional[str]) -> Lis
     return records
 
 
+_sockets: 'WeakSet[socket.socket]' = WeakSet()
+
+
+def _close_inherited_streams() -> None:
+    # A relay GET can outlive HTTPX shutdown. Its worker disappeared at
+    # fork, so the child cannot rely on a final release through the pool.
+    for sock in list(_sockets):
+        with suppress(OSError):
+            sock.close()
+    _sockets.clear()
+
+
+with suppress(AttributeError):
+    os.register_at_fork(after_in_child=_close_inherited_streams)
+
+
+class _ClientSocket(ssl.SSLSocket):
+    """Register the new socket after TLS takes ownership of the descriptor."""
+
+    def do_handshake(self, block: bool = False) -> None:
+        _sockets.add(self)
+        super().do_handshake(block)
+
+
 class _DeadlineStream(httpcore.NetworkStream):
     """Bound each socket read for a response by the remaining body budget."""
 
@@ -350,6 +383,9 @@ class _DeadlineStream(httpcore.NetworkStream):
         self, ssl_context: ssl.SSLContext, server_hostname: Optional[str] = None,
         timeout: Optional[float] = None,
     ) -> httpcore.NetworkStream:
+        default_socket: object = ssl.SSLSocket
+        if ssl_context.sslsocket_class is default_socket:
+            ssl_context.sslsocket_class = _ClientSocket
         return _DeadlineStream(self.stream.start_tls(ssl_context, server_hostname, timeout))
 
     def get_extra_info(self, info: str) -> object:
@@ -403,6 +439,7 @@ class AddressBackend(httpcore.SyncBackend):
         except OSError as error:
             raise httpcore.ConnectError(str(error)) from None
         try:
+            _sockets.add(sock)
             if timeout is not None:
                 sock.settimeout(timeout)
             if local_address is not None:
@@ -426,14 +463,43 @@ class AddressBackend(httpcore.SyncBackend):
         return _DeadlineStream(SyncStream(sock))
 
 
+def _close_pools(pools: List[httpx.HTTPTransport]) -> None:
+    """Drain detached pools even if interrupted during the final reader's close."""
+    try:
+        while pools:
+            with suppress(Exception):
+                pools[-1].close()
+            pools.pop()
+    finally:
+        # Detached pools have no other owner to retry an interrupted close.
+        for pool in pools:
+            with suppress(Exception):
+                pool.close()
+
+
+def release_transport_error(error: httpx.RequestError) -> None:
+    """Break cycles created by HTTPX and httpcore while mapping a discarded exception."""
+    # A generator context manager can retain the mapped exception through
+    # its own traceback. Leave the traceback and caller frames intact.
+    with suppress(Exception):  # An audit hook may forbid inspecting frames.
+        for failure in (error, error.__cause__):
+            if failure is not None:
+                for frame, _ in walk_tb(failure.__traceback__):
+                    if frame.f_code is AddressTransport._resolve.__code__:
+                        return  # A caller-supplied resolver owns the rest of the stack.
+                    if cast(object, frame.f_globals) is cast(object, vars(contextlib)):
+                        frame.clear()
+
+
 class AddressTransport(httpx.BaseTransport):
     """Try resolved addresses until one completes an HTTP response."""
 
     def __init__(self, cache: AddressCache, resolver: Resolver = system_resolver) -> None:
         self.cache = cache
         self.resolver = resolver
+        self._closed = False
         self._transports: Dict[str, httpx.HTTPTransport] = {}
-        self._active_transports: Dict[str, int] = {}
+        self._active_transports: Dict[str, Set[object]] = {}
         self._evict_transports: Set[str] = set()
         self._failed: Set[Tuple[str, str]] = set()
         self._resolved: Dict[Tuple[str, int], List[AddressInfo]] = {}
@@ -461,6 +527,12 @@ class AddressTransport(httpx.BaseTransport):
             self._failed = set()
             self._resolved = {}
 
+    def _check_open(self) -> None:
+        # A relay request may still be resolving or acquiring a connection
+        # when the caller closes the API. Check under the pool lock.
+        if self._closed:
+            raise httpx.CloseError('The address transport has closed.')
+
     def _transport_key(self, host: str, record: AddressInfo) -> str:
         return host + '@' + repr(record[4])
 
@@ -483,6 +555,7 @@ class AddressTransport(httpx.BaseTransport):
             raise httpx.ConnectError('No addresses resolved for ' + host)
         stale: List[httpx.HTTPTransport] = []
         with self._lock:
+            self._check_open()
             self._resolved[key] = list(records)
             active_keys = {
                 self._transport_key(resolved_host, record)
@@ -500,9 +573,7 @@ class AddressTransport(httpx.BaseTransport):
                     self._evict_transports.add(transport_key)
                 else:
                     stale.append(self._transports.pop(transport_key))
-        for transport in stale:
-            with suppress(Exception):
-                transport.close()
+        _close_pools(stale)
         return preferred_first(records, self.cache.preferred(host))
 
     def _ordered(self, host: str, port: int) -> List[AddressInfo]:
@@ -530,43 +601,34 @@ class AddressTransport(httpx.BaseTransport):
         transport._pool._network_backend = AddressBackend(record)
         return transport
 
-    def _transport(self, record: AddressInfo, host: str) -> httpx.HTTPTransport:
+    def _acquire_transport(self, record: AddressInfo, slot: _Slot) -> httpx.HTTPTransport:
         self._ensure_process()
-        key = self._transport_key(host, record)
+        key, token = slot
+        # DNS refresh and shutdown must see the pool and its first user together.
         with self._lock:
+            self._check_open()
             transport = self._transports.get(key)
             if transport is None:
                 transport = self._create_transport(record)
                 self._transports[key] = transport
+            self._evict_transports.discard(key)
+            self._active_transports.setdefault(key, set()).add(token)
             return transport
 
-    def _acquire_transport(self, record: AddressInfo, host: str) -> Tuple[httpx.HTTPTransport, str]:
-        transport = self._transport(record, host)
-        key = self._transport_key(host, record)
-        with self._lock:
-            current = self._transports.get(key)
-            if current is None and isinstance(transport, httpx.HTTPTransport):
-                current = self._create_transport(record)
-                self._transports[key] = current
-            selected = current if current is not None else transport
-            self._evict_transports.discard(key)
-            self._active_transports[key] = self._active_transports.get(key, 0) + 1
-        return selected, key
-
-    def _release_transport(self, key: str) -> None:
+    def _release_transport(self, slot: _Slot) -> None:
+        # Retrying an interrupted release must never consume another request's slot.
+        key, token = slot
         stale: Optional[httpx.HTTPTransport] = None
         with self._lock:
-            remaining = self._active_transports.get(key, 0) - 1
-            if remaining > 0:
-                self._active_transports[key] = remaining
-            else:
+            active = self._active_transports.get(key, set())
+            active.discard(token)
+            if not active:
                 self._active_transports.pop(key, None)
                 if key in self._evict_transports:
                     self._evict_transports.discard(key)
                     stale = self._transports.pop(key, None)
         if stale is not None:
-            with suppress(Exception):
-                stale.close()
+            _close_pools([stale])
 
     def _mark_failed(self, host: str, record: AddressInfo) -> None:
         self._ensure_process()
@@ -608,27 +670,56 @@ class AddressTransport(httpx.BaseTransport):
         self, request: httpx.Request, host: str, records: List[AddressInfo],
         extensions: Dict[str, object], timeout: Dict[str, object],
     ) -> httpx.Response:
+        def handoff(reply: httpx.Response) -> httpx.Response:
+            # Keep the attempt responsible until HTTPX's caller has a closer.
+            # Registering the callback can itself be interrupted.
+            cleanup = extensions.pop(HANDOFF_EXTENSION, None)
+            if isinstance(cleanup, ExitStack):
+                # HTTPX sets is_closed before it closes the underlying stream.
+                # Fall back to the stream if automatic close is interrupted.
+                stream = cast(_ResultStream, reply.stream)
+
+                def restore_stream() -> None:
+                    # Drop HTTPX's response/stream cycle after both closers have run.
+                    reply.stream = stream
+
+                cleanup.callback(restore_stream)
+                cleanup.callback(lambda: stream.close())
+                cleanup.callback(reply.close)
+            return reply
+
+        deadline = cast(float, extensions.get(DEADLINE_EXTENSION, float('inf')))
         remaining_budget = cast(Optional[float], timeout.get('connect'))
         last_error: Optional[httpx.TransportError] = None
         last_response: Optional[httpx.Response] = None
         last_deadline_stream: Optional[_DeadlineStream] = None
-        last_read_timeout: Optional[float] = None
+        read_timeout = cast(Optional[float], timeout.get('read'))
         current_response: Optional[httpx.Response] = None
-        current_transport_key: Optional[str] = None
+        current_slot: Optional[_Slot] = None
         try:
             for index, record in enumerate(records):
                 started_at = time.perf_counter()
+                # DNS and previous addresses consume the same operation budget.
+                left = deadline - started_at
+                if left <= 0 or (remaining_budget is not None and remaining_budget <= 0):
+                    break
+                if last_error is not None:
+                    release_transport_error(last_error)
+                    last_error = None
+                attempt_timeout = dict(timeout)
                 if remaining_budget is not None:
-                    if remaining_budget <= 0:
-                        break
-                    attempt_timeout = dict(timeout)
                     attempt_timeout['connect'] = remaining_budget / (len(records) - index)
-                    extensions['timeout'] = attempt_timeout
-                transport, transport_key = self._acquire_transport(record, host)
+                if DEADLINE_EXTENSION in extensions:
+                    attempt_timeout = {k: min(cast(float, v), left) for k, v in attempt_timeout.items()}
+                extensions['timeout'] = attempt_timeout
+                # Own the token before registration, even if acquisition is interrupted.
+                slot = current_slot = (self._transport_key(host, record), object())
+                transport = self._acquire_transport(record, slot)
                 try:
                     response = transport.handle_request(request)
                 except httpx.TransportError as error:
-                    self._release_transport(transport_key)
+                    self._release_transport(current_slot)
+                    current_slot = None
                     self._mark_failed(host, record)
                     last_error = error
                     if remaining_budget is not None and isinstance(error, UNSENT_ERRORS):
@@ -636,97 +727,72 @@ class AddressTransport(httpx.BaseTransport):
                     if request.method in SAFE_METHODS or isinstance(error, UNSENT_ERRORS):
                         continue
                     raise
-                except BaseException:
-                    self._release_transport(transport_key)
-                    raise
                 current_response = response
-                current_transport_key = transport_key
-                def release_transport(selected_key: str = transport_key) -> None:
-                    self._release_transport(selected_key)
                 deadline_stream = _response_deadline_stream(response)
-                read_timeout = cast(Optional[float], timeout.get('read'))
                 if deadline_stream is not None and read_timeout is not None:
-                    deadline_stream.deadline = time.perf_counter() + read_timeout
-                if not 200 <= response.status_code < 300:
-                    if response.status_code in RETRYABLE_STATUSES or response.status_code >= 500:
-                        self._mark_failed(host, record)
-                        if last_response is not None:
-                            with suppress(Exception):
-                                last_response.close()
-                        response.stream = _ResultStream(cast(httpx.SyncByteStream, response.stream), None, deadline_stream=deadline_stream, release_transport=release_transport)
-                        last_response = response
-                        last_deadline_stream = deadline_stream
-                        last_read_timeout = read_timeout
-                        current_response = None
-                        current_transport_key = None
-                        if request.method in SAFE_METHODS:
-                            continue
-                        return response
-                    if last_response is not None:
-                        with suppress(Exception):
-                            last_response.close()
-                    def finish_error(answered: bool, selected: AddressInfo = record) -> None:
-                        self._finish(host, selected, answered, cache=False)
-
-                    defer = bool(extensions.get(DEFER_FINISH_EXTENSION))
-                    response.stream = _ResultStream(
-                        cast(httpx.SyncByteStream, response.stream), finish_error,
-                        unread_answered=None, auto_finish=not defer, deadline_stream=deadline_stream,
-                        release_transport=release_transport,
-                    )
-                    cast(Dict[str, object], response.extensions)[ADDRESS_FINISH_EXTENSION] = finish_error
-                    current_response = None
-                    current_transport_key = None
-                    return response
+                    deadline_stream.deadline = min(deadline, time.perf_counter() + read_timeout)
+                retryable = response.status_code in RETRYABLE_STATUSES or response.status_code >= 500
+                if retryable:
+                    self._mark_failed(host, record)
                 if last_response is not None:
                     with suppress(Exception):
                         last_response.close()
-                skip_body = bool(extensions.get(SKIP_BODY_EXTENSION))
 
-                def finish(answered: bool, selected: AddressInfo = record) -> None:
-                    self._finish(host, selected, answered, cache=True)
+                def release_transport(selected: _Slot = slot) -> None:
+                    self._release_transport(selected)
 
-                defer = bool(extensions.get(DEFER_FINISH_EXTENSION))
+                success = 200 <= response.status_code < 300
+                finish = None if retryable else partial(self._finish, host, record, cache=success)
                 response.stream = _ResultStream(
                     cast(httpx.SyncByteStream, response.stream), finish,
-                    unread_answered=skip_body, auto_finish=not defer, deadline_stream=deadline_stream,
-                    release_transport=release_transport,
+                    unread_answered=bool(extensions.get(SKIP_BODY_EXTENSION)) if success else None,
+                    auto_finish=not extensions.get(DEFER_FINISH_EXTENSION),
+                    deadline_stream=deadline_stream, release_transport=release_transport,
                 )
-                cast(Dict[str, object], response.extensions)[ADDRESS_FINISH_EXTENSION] = finish
+                current_slot = None  # The response stream now owns it.
+                if finish is not None:
+                    cast(Dict[str, object], response.extensions)[ADDRESS_FINISH_EXTENSION] = finish
+                if not retryable or request.method not in SAFE_METHODS:
+                    return handoff(response)
+                # Keep the last retryable HTTP response if all later addresses fail.
+                last_response, last_deadline_stream = response, deadline_stream
                 current_response = None
-                current_transport_key = None
-                return response
             if last_response is not None:
-                if last_deadline_stream is not None and last_read_timeout is not None:
-                    last_deadline_stream.deadline = time.perf_counter() + last_read_timeout
-                return last_response
+                if last_error is not None:
+                    release_transport_error(last_error)
+                if last_deadline_stream is not None and read_timeout is not None:
+                    last_deadline_stream.deadline = min(deadline, time.perf_counter() + read_timeout)
+                return handoff(last_response)
             if last_error is not None:
                 raise last_error
             raise httpx.ConnectTimeout('The connect budget was exhausted.')
         except BaseException:
             if current_response is not None:
-                wrapped = isinstance(current_response.stream, _ResultStream)
                 with suppress(Exception):
                     current_response.close()
-                if not wrapped and current_transport_key is not None:
-                    self._release_transport(current_transport_key)
+            if current_slot is not None:
+                self._release_transport(current_slot)
             if last_response is not None:
                 with suppress(Exception):
                     last_response.close()
+                    cast(_ResultStream, last_response.stream).close()
             raise
+        finally:
+            # A failed attempt's traceback includes this frame and the request body.
+            del last_error
 
     def close(self) -> None:
         self._ensure_process()
         with self._lock:
-            transports = list(self._transports.values())
-            self._transports.clear()
-            self._active_transports = {}
-            self._evict_transports = set()
+            self._closed = True
+            # A request already holding a pool can open its socket later.
+            # Close that pool on final release, including failed requests.
+            self._evict_transports.update(self._active_transports)
+            idle = self._transports.keys() - self._active_transports.keys()
+            transports = [self._transports.pop(key) for key in idle]
             self._resolved.clear()
             self._failed = set()
-        for transport in transports:
-            with suppress(Exception):
-                transport.close()
+        _close_pools(transports)
         self.cache.flush()
 
 
