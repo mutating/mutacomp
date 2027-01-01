@@ -2096,7 +2096,8 @@ def test_scope_nested_receipts_preserve_completed_outer_steps(entry, diagnose, p
     """Keep the outer prefix and the failing command issued by its token callback.
 
     Complete a flush before verification. Wrap failures inside the callback or detach the traceback before or after
-    the chain unwinds. An independent diagnostic must stay out of the report.
+    the chain unwinds. For a group, run one more command after catching the
+    failure so that ignoring the group would also include that diagnostic.
     """
     def dispatch(peer, row):
         peer.result(row, stdout=row['command'].encode(), returncode=int(row['command'] == 'verify'))
@@ -2125,6 +2126,7 @@ def test_scope_nested_receipts_preserve_completed_outer_steps(entry, diagnose, p
                         if propagation == 'context':
                             raise ValueError('wrapper')  # noqa: B904 - exercise implicit context.
                         if propagation == 'group':
+                            isolate.run('inspect')
                             raise ExceptionGroup('wrapper', [failure]) from None
                         raise
                 return False
@@ -2140,7 +2142,10 @@ def test_scope_nested_receipts_preserve_completed_outer_steps(entry, diagnose, p
         execute()
     assert isinstance(caught.value.__context__, ExceptionGroup if propagation == 'group' else ValueError)
     assert [row.stdout for row in caught.value.results] == ['first', 'flush', 'verify']
-    assert [row['command'] for row in api_stub.commands] == ['first', 'flush', 'verify'] + (['audit'] if diagnose else [])
+    expected = ['first', 'flush', 'verify'] + (['audit'] if diagnose else [])
+    if propagation == 'group':
+        expected.append('inspect')
+    assert [row['command'] for row in api_stub.commands] == expected
 
 
 @pytest.mark.parametrize('detach', [True, False])
@@ -2260,7 +2265,7 @@ def test_readonly_traceback_callback_retains_its_identity(entry, configured, api
 
 
 def test_exception_group_keeps_the_failed_command_receipt(configured, api_stub):
-    """Read the original group members even when a subclass hides them behind a property."""
+    """Keep the original failure even if the caller reuses the list and a subclass hides the members."""
     accessed = []
 
     class Checks(ExceptionGroup):
@@ -2278,7 +2283,10 @@ def test_exception_group_keeps_the_failed_command_receipt(configured, api_stub):
             with pytest.raises(ValueError, match='verify') as original:
                 isolate.run('verify', exception=ValueError)
             isolate.run('audit')
-            raise Checks('checks', [ValueError('unrelated'), original.value]) from None
+            failures = [ValueError('unrelated'), original.value]
+            group = Checks('checks', failures)
+            failures.clear()
+            raise group from None
 
     with pytest.raises(PermissionDeniedError) as caught:
         execute()
