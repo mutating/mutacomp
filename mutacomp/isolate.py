@@ -2,7 +2,6 @@
 
 import os
 import shlex
-import sys
 import threading
 import time
 from concurrent.futures import wait
@@ -36,6 +35,7 @@ from uuid import uuid4
 from weakref import ref
 
 from cantok import AbstractToken, DefaultToken, SimpleToken
+from exceptiongroup import BaseExceptionGroup
 from semver import Version
 from throng.abstracts.abstract_isolate import AbstractIsolate
 from throng.abstracts.meta import (
@@ -503,8 +503,8 @@ class MutacompIsolate(AbstractIsolate):
             if cause is None and not cast(bool, fields['__suppress_context__'].__get__(error)):
                 cause = fields['__context__'].__get__(error)
             pending.append(cause)
-            if sys.version_info >= (3, 11) and issubclass(type(error), BaseExceptionGroup):
-                group: Mapping[str, MemberDescriptorType] = vars(BaseExceptionGroup)
+            if issubclass(type(error), BaseExceptionGroup):
+                group: Mapping[str, Union[MemberDescriptorType, property]] = vars(BaseExceptionGroup)
                 members: Tuple[BaseException, ...] = group['exceptions'].__get__(error)
                 pending.extend(reversed(members))
         return None
@@ -641,11 +641,11 @@ class MutacompIsolate(AbstractIsolate):
         finally:
             # A result finalizer may call kill, even from another thread.
             # Only the call that took ownership of shutdown drops the reports.
-            del results, current
             if disposing:
                 self._cleanup_results = []
                 self._prepared = []
                 self._detached.clear()
+            del results, current
 
     def _can_submit(self, token: AbstractToken, poll: Optional[TokenPoll] = None) -> bool:
         try:
@@ -654,11 +654,13 @@ class MutacompIsolate(AbstractIsolate):
                 current.checking = True
             try:
                 if poll is not None:
-                    return callback_call(poll.result, self._managed_loss)
-                return token_allows(token, self._managed_loss)
+                    allowed = callback_call(poll.result, self._managed_loss)
+                else:
+                    allowed = token_allows(token, self._managed_loss)
             finally:
                 if current is not None:
                     current.checking = False
+            return allowed
         except InfrastructureError as failure:
             # An interrupted manual chain already identifies the lost work.
             # A manager must not retry its own commands for a foreign loss.
@@ -813,9 +815,9 @@ class MutacompIsolate(AbstractIsolate):
                 deadline = now + settings.cancellation_timeout
                 try:
                     self._transfer.send(message(op='cancel', id=command_id), deadline)
+                    continue
                 except OperationTimeoutError as error:
                     raise CancellationTimeoutError('The cancellation request timed out.') from error
-                continue
             frame = self._transfer.channel.receive(min(settings.poll_interval, deadline - now, lease_remaining))
             if frame is not None:
                 if cancelling and time.perf_counter() >= deadline:

@@ -20,6 +20,7 @@ dependencies = [
     # 1.11 rejects the agent's self-signed certificate and changes QUIC receive buffers.
     'aioquic>=1.2,<1.11',
     'cryptography>=42',
+    'exceptiongroup>=1.1,<2',
     'httpcore>=1,<2',
     'keyring>=24.3,<26',
     'pathspec>=0.12,<1',

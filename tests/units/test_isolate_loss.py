@@ -19,6 +19,7 @@ from uuid import uuid4
 import httpx
 import pytest
 from cantok import ConditionToken, SimpleToken
+from exceptiongroup import ExceptionGroup
 from throng.errors import (
     CannotCancelNonExistingIsolateError,
     CannotInstallDependencyError,
@@ -2090,10 +2091,7 @@ def test_scope_failure_receipts_survive_diagnostics(entry, handling, configured,
 
 @pytest.mark.parametrize('entry', ['run', 'chain'])
 @pytest.mark.parametrize('diagnose', [True, False])
-@pytest.mark.parametrize('propagation', [
-    'none', 'inner', 'outer', 'cause', 'context',
-    pytest.param('group', marks=pytest.mark.skipif(sys.version_info < (3, 11), reason='groups require Python 3.11')),
-])
+@pytest.mark.parametrize('propagation', ['none', 'inner', 'outer', 'cause', 'context', 'group'])
 def test_scope_nested_receipts_preserve_completed_outer_steps(entry, diagnose, propagation, configured, api_stub):
     """Keep the outer prefix and the failing command issued by its token callback.
 
@@ -2261,7 +2259,6 @@ def test_readonly_traceback_callback_retains_its_identity(entry, configured, api
     assert len(api_stub.commands) == int(entry == 'between')
 
 
-@pytest.mark.skipif(sys.version_info < (3, 11), reason='exception groups require Python 3.11')
 def test_exception_group_keeps_the_failed_command_receipt(configured, api_stub):
     """Read the original group members even when a subclass hides them behind a property."""
     accessed = []

@@ -843,6 +843,7 @@ def test_first_candidate_timeout_retires_quic_timers(monkeypatch):
 
     Inspect the pending retransmission when hello times out, before the old
     endpoint is discarded. Its callback must never write to a closed socket.
+    The next attempt must keep the UDP port advertised during discovery.
     """
     monkeypatch.setenv('MC_STUN_PORT', '3478')
     original = _Stream.hello
@@ -857,10 +858,12 @@ def test_first_candidate_timeout_retires_quic_timers(monkeypatch):
 
     monkeypatch.setattr(_Stream, 'hello', observe)
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as silent, peer() as agent, closing(Channel(Relay())) as channel:
+        source_port = channel._udp.getsockname()[1]
         silent.bind(('127.0.0.1', 0))
         agent.offer['candidates'].insert(0, f'127.0.0.1:{silent.getsockname()[1]}')
         channel.connect(IDENTITY, agent.offer, 5)
         assert channel.transport == 'p2p'
+        assert channel._direct.socket.get_extra_info('sockname')[1] == source_port
         channel.send(b'Babc', 5)
         assert channel.receive(5) == b'Babc'
         timer, = abandoned
@@ -1173,7 +1176,7 @@ def test_interrupted_quic_construction_releases_resources(stage, monkeypatch):
     The latter detects a leaked duplicate even after the discovery socket closes.
     """
     loops = []
-    new_loop = asyncio.new_event_loop
+    new_loop = asyncio.SelectorEventLoop
 
     def interrupt(*_args, **_kwargs):
         raise RuntimeError('interrupted during construction')
@@ -1184,7 +1187,7 @@ def test_interrupted_quic_construction_releases_resources(stage, monkeypatch):
         monkeypatch.setattr(loop, 'create_datagram_endpoint', interrupt)
         return loop
 
-    monkeypatch.setattr(asyncio, 'new_event_loop', create_loop)
+    monkeypatch.setattr(asyncio, 'SelectorEventLoop', create_loop)
     if stage == 'thread':
         monkeypatch.setattr(threading, 'Thread', interrupt)
     elif stage == 'register':
@@ -1198,6 +1201,7 @@ def test_interrupted_quic_construction_releases_resources(stage, monkeypatch):
             channel.connect(IDENTITY, offer, 2)
     try:
         assert caught.value.__traceback__ is not None
+        assert len(loops) == (0 if stage == 'thread' else 1)
         assert all(loop.is_closed() for loop in loops)
         with socket.socket(type=socket.SOCK_DGRAM) as retry:
             retry.bind(address)
@@ -1313,7 +1317,8 @@ def test_quic_teardown_aborts_buffered_datagram(monkeypatch):
     """A full UDP send buffer must not keep the socket open after loop shutdown.
 
     Stall writes only on the connected client socket and enqueue a datagram
-    before closing. The transport has no event loop to flush it afterwards.
+    before closing. Retain the transport so its destructor cannot mask a
+    socket left open when the event loop stops with data still queued.
     """
     original = socket.socket.sendto
     blocked = threading.Event()
@@ -1327,9 +1332,10 @@ def test_quic_teardown_aborts_buffered_datagram(monkeypatch):
     with peer() as agent, closing(Channel(Relay())) as channel:
         channel.connect(IDENTITY, agent.offer, 6)
         direct = channel._direct
-        client = direct.socket.get_extra_info('socket')
+        transport = direct.socket
+        client = transport.get_extra_info('socket')
         monkeypatch.setattr(socket.socket, 'sendto', sendto)
-        direct.loop.call_soon_threadsafe(direct.socket.sendto, b'x', direct.stream.peer)
+        direct.loop.call_soon_threadsafe(transport.sendto, b'x', direct.stream.peer)
         assert blocked.wait(3)
     assert client.fileno() == -1
 

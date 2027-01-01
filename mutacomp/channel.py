@@ -292,7 +292,9 @@ class _Direct:
 
     def __init__(self) -> None:
         self.thread = threading.Thread(target=self._run, name='mutacomp-quic', daemon=True)
-        self.loop = asyncio.new_event_loop()
+        # Windows' proactor shuts down a failed candidate's duplicated socket,
+        # which also disables the UDP port reserved for the remaining candidates.
+        self.loop = asyncio.SelectorEventLoop()
         self._stopping = False
         self.stream: Optional[_Stream] = None
         self.socket: Optional[asyncio.DatagramTransport] = None
