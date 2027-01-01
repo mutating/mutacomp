@@ -1,20 +1,18 @@
 """Failure boundaries, protocol validation and cleanup remain observable to callers."""
 
 import gc
-import hashlib
-import json
 import os
 import stat
 import threading
 import time
 import weakref
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
 from io import BytesIO
 from pathlib import Path
-from tarfile import open as open_tar
+from tarfile import BLOCKSIZE, GNU_FORMAT, RECORDSIZE, TarFile, open as open_tar
 from types import SimpleNamespace
+from unittest.mock import patch
 from uuid import uuid4
 
 import httpx
@@ -24,14 +22,13 @@ from throng.errors import InfrastructureError, InterruptedInstallationError
 
 import mutacomp.api as api_module
 from mutacomp import MutacompManager, Settings
-from mutacomp.api import API, Reply, ServerClock
+from mutacomp.api import API, Reply
 from mutacomp.errors import (
     APIError,
     IsolateUnavailableError,
     MetadataError,
     MissingTokenError,
     OperationCancelledError,
-    OperationTimeoutError,
     ProtocolError,
     StateError,
 )
@@ -44,7 +41,6 @@ from mutacomp.state import (
     _matches,
     _relative_to_root,
 )
-from tests.units.test_execution import result
 
 
 def test_changed_api_endpoint_uses_its_own_keyring_namespace(api_stub, clean_environment):
@@ -376,11 +372,78 @@ def test_windows_reparse_entry_reported_as_file_is_rejected(tmp_path, monkeypatc
 
 @pytest.mark.parametrize('mode', ['file', 'header', 'padding'])
 def test_state_size_limit_includes_archive_overhead(tmp_path, mode):
-    """A configured cap includes tar headers and final padding as well as file bytes."""
-    if mode != 'padding':
-        (tmp_path / 'data').write_bytes(b'x' * (1024 if mode == 'file' else 0))
-    with pytest.raises(StateError):
+    """Stop before copying a large file, after a directory header or at close.
+
+    Count actual tar writes. The first directory alone exceeds the cap,
+    so the writer must never proceed to the second one.
+    """
+    if mode == 'header':
+        (tmp_path / 'a').mkdir()
+        (tmp_path / 'b').mkdir()
+    elif mode == 'file':
+        (tmp_path / 'data').write_bytes(b'x' * 1024)
+    writes = patch.object(TarFile, 'addfile', autospec=True, side_effect=TarFile.addfile)
+    with writes as add, pytest.raises(StateError, match='artifact limit'):
         MutacompManager(tmp_path, settings=Settings(max_artifact_bytes=128)).read()
+    assert add.call_count == (1 if mode == 'header' else 0)
+
+
+@pytest.mark.parametrize('padding', [False, True])
+def test_state_error_releases_partial_archive(tmp_path, monkeypatch, padding):
+    """Keeping a size error must not keep a partially packed directory alive.
+
+    Exceed the limit on a second file or only when tar adds its final
+    blocks. Check both ways the traceback could own the data, through
+    the open buffer and through bytes obtained before checking the size.
+    """
+    class ArchiveBuffer(BytesIO):
+        def getvalue(self):
+            pytest.fail('An oversized archive should not be materialized')
+
+    if padding:
+        # A long name adds a PAX header beyond the minimum size estimate.
+        (tmp_path / ('a' * 120)).write_bytes(b'x' * 8192)
+    else:
+        (tmp_path / 'a').write_bytes(b'x' * 4096)
+        (tmp_path / 'b').write_bytes(b'x' * 8192)
+    buffer = ArchiveBuffer()
+    monkeypatch.setattr('mutacomp.state.BytesIO', lambda: buffer)
+    manager = MutacompManager(tmp_path, settings=Settings(max_artifact_bytes=RECORDSIZE))
+    with pytest.raises(StateError, match='artifact limit'):
+        manager.read()
+    assert buffer.closed
+
+
+def test_state_preflight_reserves_whole_tar_records(tmp_path, monkeypatch):
+    """Accept an exact tar record, then reject one extra byte before copying.
+
+    GNU headers for short names have a fixed size even for large UIDs.
+    The first file fills two blocks, the second needs its header, and
+    the archive ends in two empty blocks. A partial record cannot be used
+    even if the server allows all but one byte of it.
+    """
+    monkeypatch.setattr(TarFile, 'format', GNU_FORMAT)
+    (tmp_path / 'a').write_bytes(b'a' * BLOCKSIZE)
+    second = tmp_path / 'b'
+    data = b'b' * (RECORDSIZE - 5 * BLOCKSIZE)
+    second.write_bytes(data)
+    manager = MutacompManager(tmp_path, settings=Settings(max_artifact_bytes=RECORDSIZE))
+    archive = manager.read()
+    assert len(archive) == RECORDSIZE
+    with open_tar(fileobj=BytesIO(archive)) as tar:
+        assert tar.extractfile('b').read() == data
+
+    addfile = TarFile.addfile
+
+    def guard(archive, info, *args, **kwargs):
+        assert info.name == 'a', 'the second payload cannot fit a whole tar record'
+        return addfile(archive, info, *args, **kwargs)
+
+    monkeypatch.setattr(TarFile, 'addfile', guard)
+    second.write_bytes(data + b'x')
+    manager.settings.max_artifact_bytes = 2 * RECORDSIZE - 1
+    with pytest.raises(StateError, match='artifact limit'):
+        manager.read()
 
 
 def test_hardlinked_state_files_are_counted_once(tmp_path):
@@ -426,33 +489,33 @@ def test_invalid_explicit_state_fails_before_auth_or_network(state, configured, 
     assert not api_stub.requests
 
 
-@pytest.mark.parametrize('stage', ['auth', 'upload', 'provisioning', 'provisioning_poll'])
+@pytest.mark.parametrize('stage', ['auth', 'limit', 'provisioning', 'provisioning_poll'])
 def test_cancellation_during_allocation_cleans_known_resources(stage, configured, api_stub):
     """Prevent cancellation during provisioning polls from returning a live allocation."""
     token = SimpleToken()
     path = {
-        'auth': '/v1/auth/check', 'upload': '/v1/artifacts', 'provisioning': '/v1/isolates',
+        'auth': '/v1/auth/check', 'limit': '/v1/artifacts/limit', 'provisioning': '/v1/isolates',
         'provisioning_poll': '/v1/isolates/' + api_stub.isolate_id,
     }[stage]
     if stage == 'provisioning_poll':
         api_stub.routes['POST', '/v1/isolates'] = lambda _request: httpx.Response(202, json={
             'id': api_stub.isolate_id, 'status': 'provisioning', 'expires_at': '2099-01-01T00:00:00Z',
         })
-    def reply(request):
+    def reply(_request):
         token.cancel()
         if stage == 'auth':
             return httpx.Response(200, json={'valid': True, 'scopes': ['read', 'execute']})
-        if stage == 'upload':
-            return httpx.Response(201, json={'id': api_stub.artifact_id, 'sha256': hashlib.sha256(request.content).hexdigest()})
+        if stage == 'limit':
+            return httpx.Response(200, json=api_stub.limit)
         return httpx.Response(200 if stage == 'provisioning_poll' else 202, json={
             'id': api_stub.isolate_id, 'computer_id': api_stub.computer_id,
             'status': 'ready' if stage == 'provisioning_poll' else 'provisioning', 'expires_at': '2099-01-01T00:00:00Z',
         })
-    api_stub.routes['GET' if stage in ('auth', 'provisioning_poll') else 'POST', path] = reply
+    api_stub.routes['GET' if stage in ('auth', 'limit', 'provisioning_poll') else 'POST', path] = reply
     with pytest.raises(OperationCancelledError):
         configured.get(b'state', token=token)
     deleted = [r.url.path for r in api_stub.requests if r.method == 'DELETE']
-    assert deleted == ([] if stage == 'auth' else ['/v1/' + ('artifacts/' + api_stub.artifact_id if stage == 'upload' else 'isolates/' + api_stub.isolate_id)])
+    assert deleted == ([] if stage in ('auth', 'limit') else ['/v1/isolates/' + api_stub.isolate_id])
 
 
 def test_failed_cleanup_preserves_original_allocation_error(configured, api_stub, monkeypatch):
@@ -463,12 +526,13 @@ def test_failed_cleanup_preserves_original_allocation_error(configured, api_stub
         clients.append(instance._client)
         return instance
     monkeypatch.setattr('mutacomp.manager.API', api)
-    api_stub.routes['POST', '/v1/isolates'] = lambda _request: httpx.Response(409)
-    api_stub.routes['DELETE', '/v1/artifacts/' + api_stub.artifact_id] = lambda _request: httpx.Response(503)
+    api_stub.routes['GET', '/v1/isolates/' + api_stub.isolate_id + '/offer'] = lambda _request: httpx.Response(409)
+    api_stub.routes['DELETE', '/v1/isolates/' + api_stub.isolate_id] = lambda _request: httpx.Response(503)
     try:
-        with pytest.raises(APIError) as caught:
+        with pytest.raises(InfrastructureError) as caught:
             configured.get(b'state')
-        assert caught.value.status_code == 409
+        assert isinstance(caught.value.__cause__, APIError)
+        assert caught.value.__cause__.status_code == 409
         assert len(clients) == 1
         assert clients[0].is_closed
     finally:
@@ -501,85 +565,91 @@ def test_invalid_lease_is_not_silently_used(kind, configured, api_stub):
     else:
         with configured.scope as isolate:
             api_stub.routes['POST', '/v1/isolates/' + api_stub.isolate_id + '/renew'] = lambda _request: httpx.Response(200, json={'id': str(uuid4()), 'expires_at': '2099-01-01T00:00:00Z'})
-            assert isolate._lease.stop.wait(2)
-            with pytest.raises(ProtocolError):
+            assert isolate._transfer.lease._stop.wait(2)
+            with pytest.raises(InfrastructureError):
                 isolate.run('work')
 
 
-@pytest.mark.parametrize('header', ['garbage', 'Wed, 21 Oct 2026 12:00:00', 'Fri, 31 Dec 9999 23:59:59 GMT'])
-def test_invalid_http_date_is_a_protocol_error(header):
-    now = time.perf_counter()
+@pytest.mark.parametrize('header', [None, 'garbage', '2026-10-21T12:00:00'])
+def test_invalid_lease_sample_is_a_protocol_error(header):
+    """An ambiguous time source cannot authorize commands on an offline API."""
+    headers = {} if header is None else {'x-isolate-server-time': header}
     with pytest.raises(ProtocolError):
-        Reply(b'', {'date': header}, now, now, now, now).deadline(datetime.now(timezone.utc))
+        Reply(b'', headers, 100).deadline(datetime.now(timezone.utc))
 
 
-def test_http_date_rounding_cannot_overestimate_remote_lease():
-    """Prevent clock skew from expiring live leases or extending them past server expiry."""
-    current = datetime(2026, 10, 21, 12, 0, tzinfo=timezone.utc)
-    deadline = Reply(b'', {'date': format_datetime(current)}, 100, 100, 100, 100).deadline(current + timedelta(seconds=60))
-    assert deadline == 159
+def test_retry_anchors_lease_to_successful_send_and_read_budget_to_headers(api_stub, monkeypatch):
+    """Fail one reservation, then delay headers longer than the body budget.
+
+    A simulated clock separates the first send, retry, headers and EOF.
+    Only time after headers counts against the body, while the lease starts
+    at the second send even if the response takes time to arrive.
+    """
+    now = 10.0
+    sample = datetime(2026, 10, 21, tzinfo=timezone.utc)
+
+    class Body(httpx.SyncByteStream):
+        def __iter__(self):
+            nonlocal now
+            now += 0.5
+            yield b'{}'
+
+    def reserve(_request):
+        nonlocal now
+        if now == 10.0:
+            now = 20.0
+            return httpx.Response(503)
+        now = 24.0
+        return httpx.Response(202, headers={'X-Isolate-Server-Time': sample.isoformat()}, stream=Body())
+
+    api_stub.routes['POST', '/v1/isolates'] = reserve
+    monkeypatch.setattr(api_module, 'time', SimpleNamespace(perf_counter=lambda: now, sleep=lambda _: None))
+    api = API(Settings(request_timeout=1), 'token')
+    try:
+        reply = api.request('POST', 'isolates', key='retry', attempts=2)
+    finally:
+        api.close()
+    assert reply.status_code == 202
+    assert reply.content == b'{}'
+    assert reply.deadline(sample + timedelta(seconds=10)) == 30.0
+    assert now == 24.5
 
 
-def test_reply_watchdog_deadline_uses_the_latest_server_clock_bound():
-    current = datetime(2026, 10, 21, 12, 0, tzinfo=timezone.utc)
-    reply = Reply(b'', {'date': format_datetime(current)}, 100, 100.7, 100.7, 100)
-    expiry = current + timedelta(seconds=0.05)
-    assert reply.deadline(expiry) == pytest.approx(99.05)
-    assert reply.watchdog_deadline(expiry) == pytest.approx(100.75)
+@pytest.mark.parametrize('cached', [True, False])
+def test_lease_uses_exact_server_time_at_request_start(cached):
+    """Count request latency against the lease even with a stale or missing Date."""
+    current = datetime(2026, 10, 21, 12, 0, 1, 800000, tzinfo=timezone.utc)
+    headers = {'x-isolate-server-time': current.isoformat()}
+    if cached:
+        headers['date'] = format_datetime(current - timedelta(seconds=1.8))
+    reply = Reply(b'', headers, 100)
+    assert reply.deadline(current + timedelta(seconds=10)) == 110
 
 
-def test_reply_deadlines_without_a_server_date_use_the_current_clock(monkeypatch):
-    current = datetime(2026, 10, 21, 12, 0, tzinfo=timezone.utc)
+def test_stale_date_must_not_allow_a_command_after_expiry(configured, api_stub, monkeypatch):
+    """Move the monotonic clock past the TTL while Uvicorn's cached Date lags.
 
-    class FrozenDate(datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return current.astimezone(tz) if tz is not None else current.replace(tzinfo=None)
-
-    monkeypatch.setattr(api_module, 'datetime', FrozenDate)
-    monkeypatch.setattr(api_module.time, 'perf_counter', lambda: 500.0)
-    reply = Reply(b'', {}, 10, 490, 490, 10)
-    expiry = current + timedelta(seconds=30)
-    assert reply.deadline(expiry) == pytest.approx(530.0)
-    assert reply.watchdog_deadline(expiry) == pytest.approx(530.0)
-
-
-@pytest.mark.parametrize(('date_change', 'received_at', 'event_upper'), [
-    (0, 100.55, 111.67), (1, 101.65, 111.67), (2, 101.85, 111.52),
-    (-1, 101.65, 114.32), (10, 101.65, 103.32),
-])
-def test_renewal_retains_the_tightest_compatible_bound_for_remote_events(date_change, received_at, event_upper):
-    first_date = datetime(2026, 12, 8, 12, 0, 20, tzinfo=timezone.utc)
-    first = ServerClock(first_date, 100, 100)
-    latest = ServerClock(first_date + timedelta(seconds=date_change), received_at, received_at)
-    clock = latest.with_earlier_observation(first)
-    event = first_date + timedelta(seconds=11.67)
-    assert clock.event_upper_bound(event) == pytest.approx(event_upper)
-    assert clock.deadline_bounds(event) == latest.deadline_bounds(event)
-    if date_change == 1:
-        reply = Reply(b'', {'date': format_datetime(first_date + timedelta(seconds=11))}, 111.80, 111.82, 111.82, 111.80)
-        assert reply.event_observed_by(event.isoformat(), clock) == pytest.approx(111.67)
-
-
-@pytest.mark.parametrize('another_renewal', [False, True])
-def test_a_fresh_date_after_a_stale_renewal_keeps_the_earlier_event_bound(another_renewal):
-    first_date = datetime(2026, 12, 8, 12, 0, 20, tzinfo=timezone.utc)
-    first = ServerClock(first_date, 100, 100)
-    stalled = ServerClock(first_date + timedelta(seconds=8), 110.99, 110.99).with_earlier_observation(first)
-    clock = stalled
-    if another_renewal:
-        clock = ServerClock(first_date + timedelta(seconds=11), 111.65, 111.65).with_earlier_observation(stalled)
-    event = first_date + timedelta(seconds=31.67)
-    reply = Reply(b'', {'date': format_datetime(first_date + timedelta(seconds=31))}, 131.80, 131.82, 131.82, 131.80)
-    assert reply.event_observed_by(event.isoformat(), clock) == pytest.approx(131.67)
+    Without a renewal the old estimate would still give 400 ms to send a
+    command. Observe the transport to ensure no command was submitted.
+    """
+    current = datetime(2026, 10, 21, 12, 0, 1, 800000, tzinfo=timezone.utc)
+    headers = {'X-Isolate-Server-Time': current.isoformat(), 'Date': format_datetime(current - timedelta(seconds=1.8))}
+    payload = {'id': api_stub.isolate_id, 'status': 'provisioning', 'expires_at': (current + timedelta(seconds=10)).isoformat()}
+    api_stub.routes['POST', '/v1/isolates'] = lambda _: httpx.Response(202, headers=headers, json=payload)
+    now = 100.0
+    monkeypatch.setattr(api_module.time, 'perf_counter', lambda: now)
+    with configured.scope(state=b'x') as isolate:
+        now += 10.4
+        with pytest.raises(InfrastructureError):
+            isolate.run('late')
+    assert not api_stub.commands
 
 
 def test_exact_explicit_state_is_uploaded(configured, api_stub):
     configured.settings.max_artifact_bytes = 3
     isolate = configured.get(b'abc')
     try:
-        upload = next(request for request in api_stub.requests if request.url.path == '/v1/artifacts')
-        assert upload.content == b'abc'
+        assert api_stub.channels[0].archive == b'abc'
     finally:
         isolate.kill()
 
@@ -598,43 +668,8 @@ def test_command_at_exact_length_limit_is_accepted(configured, api_stub):
     command = 'x' * 65536
     with configured.scope as isolate:
         assert isolate.run(command).success
-    submitted = [json.loads(request.content)['command'] for request in api_stub.requests if request.url.path.endswith('/commands')]
+    submitted = [message['command'] for message in api_stub.commands]
     assert submitted == [command]
-
-
-@pytest.mark.parametrize('body', [[], [{}, {}], [{'id': 'bad'}], [{'id': None}], [{'status': 'running', 'result': {}}]])
-def test_command_result_envelope_is_strict(body, configured, api_stub):
-    for row in body:
-        row.setdefault('id', api_stub.command_id)
-    api_stub.routes['POST', '/v1/commands/results'] = lambda _request: httpx.Response(200, json=body)
-    with configured.scope as isolate, pytest.raises(ProtocolError):
-        isolate.run('work')
-
-
-def test_failed_cancellation_does_not_replace_original_poll_failure(configured, api_stub):
-    api_stub.routes['POST', '/v1/commands/results'] = lambda _request: httpx.Response(200, json=[])
-    api_stub.routes['POST', '/v1/commands/cancel'] = lambda _request: httpx.Response(409)
-    with configured.scope as isolate, pytest.raises(ProtocolError):
-        isolate.run('work')
-
-
-@pytest.mark.parametrize('mode', ['pending', 'failed', 'obsolete', 'unknown', 'wrong_id'])
-def test_snapshot_waiting_and_failures_are_bounded(mode, configured, api_stub):
-    """Prevent a long poll pause from overrunning the snapshot completion budget."""
-    configured.settings.operation_timeout = 0.02
-    if mode == 'pending':
-        configured.settings.poll_interval = 60
-    api_stub.routes['GET', '/v1/operations/' + api_stub.operation_id] = lambda _request: httpx.Response(200, json={
-        'id': str(uuid4()) if mode == 'wrong_id' else api_stub.operation_id, 'status': mode,
-    })
-    expected = OperationTimeoutError if mode == 'pending' else IsolateUnavailableError if mode in ('failed', 'obsolete') else ProtocolError
-    with configured.scope as isolate, ThreadPoolExecutor(max_workers=1) as pool:
-        snapshot = pool.submit(isolate.read)
-        try:
-            with pytest.raises(expected):
-                snapshot.result(timeout=2)
-        finally:
-            isolate._lease.stop.set()
 
 
 @pytest.mark.parametrize('phase', ['before', 'submission', 'between'])
@@ -651,10 +686,7 @@ def test_package_installation_canceled_before_launch(phase, configured, api_stub
             return checks > 1
         token = ConditionToken(check_token, caching=False, suppress_exceptions=False)
     else:
-        def complete(_request):
-            token.cancel()
-            return result(api_stub)
-        api_stub.routes['POST', '/v1/commands/results'] = complete
+        api_stub.on_send['ack'] = lambda _peer, _message: token.cancel()
     with configured.scope as isolate:
         with pytest.raises(InterruptedInstallationError):
             isolate.install('package', 'next-package', token=token)
@@ -663,7 +695,7 @@ def test_package_installation_canceled_before_launch(phase, configured, api_stub
         for package in ('', ' ', 'bad\0package'):
             with pytest.raises(ValueError, match='Package names'):
                 isolate.install(package)
-        assert sum(r.url.path.endswith('/commands') for r in api_stub.requests) == (0 if phase in ('before', 'submission') else 1)
+        assert len(api_stub.commands) == (0 if phase in ('before', 'submission') else 1)
 
 
 @pytest.mark.parametrize('mutation', ['wrong_computer', 'huge_score', 'invalid_time', 'wrong_name', 'missing_row', 'deep_json'])
@@ -691,23 +723,40 @@ def test_benchmark_boundary_errors_are_metadata_errors(mutation, configured, api
 
 
 def test_expired_lease_unblocks_callers(configured, api_stub):
+    """A successful renewal arriving after local expiry cannot revive a lost isolate.
+
+    Hold its reply until read() observes expiry and requests shutdown. Check
+    before leaving the scope that no worker can continue to renew the lease.
+    """
+    configured.settings.renew_interval = 0.01
+    pending = threading.Event()
     with configured.scope as isolate:
-        api_stub.routes['GET', f'/v1/isolates/{api_stub.isolate_id}'] = lambda _request: httpx.Response(200, json={
-            'id': api_stub.isolate_id, 'status': 'destroying',
-        })
-        isolate._lease.deadline = time.perf_counter() - 1
-        assert isolate._lease.stop.wait(2)
+        lease = isolate._transfer.lease
+
+        def renew(_request):
+            pending.set()
+            lease._stop.wait(3)
+            return httpx.Response(200, json={
+                'id': api_stub.isolate_id, 'status': 'ready', 'expires_at': '2099-01-01T00:00:00Z',
+            })
+
+        api_stub.routes['POST', f'/v1/isolates/{api_stub.isolate_id}/renew'] = renew
+        assert pending.wait(3)
+        lease._deadline = time.perf_counter() - 1
         with pytest.raises(InfrastructureError) as caught:
             isolate.read()
         assert isinstance(caught.value, IsolateUnavailableError)
+        assert not lease._worker.is_alive()
+        assert api_stub.channels[0].closed
+        assert sum(request.method == 'DELETE' for request in api_stub.requests) == 1
 
 
 @pytest.mark.parametrize('cleanup', ['explicit', 'garbage_collection', 'kill'])
 def test_remote_cleanup_failure_closes_local_resources(cleanup, configured, api_stub):
     """Prevent leaks or swallowed explicit DELETE errors while destructors suppress cleanup failures."""
     isolate = configured.get(b'state')
-    lease = isolate._lease
-    client, thread = isolate._api._client, lease.thread
+    lease = isolate._transfer.lease
+    client, thread = isolate._api._client, lease._worker
     reference = weakref.ref(isolate)
     route = ('DELETE', '/v1/isolates/' + api_stub.isolate_id)
     api_stub.routes[route] = lambda _request: httpx.Response(409)
@@ -719,61 +768,19 @@ def test_remote_cleanup_failure_closes_local_resources(cleanup, configured, api_
                 isolate.kill()
             assert caught.value.status_code == 409
             isolate.kill()
-            with pytest.raises(APIError) as cached:
-                lease.delete()
-            assert cached.value is not caught.value
-            assert cached.value.status_code == 409
         else:
             del isolate
             gc.collect()
             assert reference() is None
         assert client.is_closed
         assert not thread.is_alive()
-        assert lease._delete_error is not None
-        assert lease._delete_error.__traceback__ is None
+        assert api_stub.channels[0].closed
         assert sum(r.method == 'DELETE' for r in api_stub.requests) == 1
     finally:
         survivor = reference()
         if survivor is not None and not client.is_closed:
             api_stub.routes[route] = lambda _request: httpx.Response(202)
             survivor.kill()
-
-
-@pytest.mark.parametrize('operation', ['metadata', 'snapshot'])
-def test_close_waits_for_inflight_reads(operation, configured, api_stub):
-    """Prevent closing HTTPX while a metadata or snapshot operation still needs the client."""
-    started, release, deleted = threading.Event(), threading.Event(), threading.Event()
-    def benchmarks(_request):
-        started.set()
-        assert release.wait(3)
-        return httpx.Response(200, json=[] if operation == 'metadata' else {
-            'id': api_stub.operation_id, 'status': 'completed', 'artifact_id': api_stub.artifact_id,
-        })
-    def delete(_request):
-        deleted.set()
-        return httpx.Response(202)
-    path = '/v1/computers/' + api_stub.computer_id + '/benchmark-results' if operation == 'metadata' else '/v1/operations/' + api_stub.operation_id
-    api_stub.routes['GET', path] = benchmarks
-    api_stub.routes['DELETE', '/v1/isolates/' + api_stub.isolate_id] = delete
-    isolate = configured.get(b'state')
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        reading = pool.submit(isolate.get_benchmarks if operation == 'metadata' else isolate.read)
-        assert started.wait(2)
-        closing = pool.submit(isolate.kill)
-        try:
-            assert deleted.wait(2)
-            with pytest.raises(FutureTimeout):
-                closing.result(timeout=0.05)
-            assert not isolate._api._client.is_closed
-        finally:
-            release.set()
-        output = reading.result(timeout=2)
-        if operation == 'metadata':
-            assert output.single_core is None
-        else:
-            assert output == api_stub.content
-        closing.result(timeout=2)
-    assert isolate._api._client.is_closed
 
 
 def test_excluded_file_is_not_archived(tmp_path):

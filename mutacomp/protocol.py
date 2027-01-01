@@ -1,25 +1,32 @@
 """Small strict decoders for the API's untrusted JSON boundary."""
 
+import json
 import re
 import sys
 from datetime import datetime, timezone
-from typing import Dict, List, Optional, cast
+from typing import Dict, List, NoReturn, Optional, Tuple, cast
 from uuid import UUID
 
-from mutacomp.errors import (
-    IsolateLeaseExpiredError,
-    IsolateLostError,
-    ProtocolError,
-    _LossEvidence,
-)
+from mutacomp.errors import ProtocolError
 
-# The controller and Power Cell attach these reasons to isolates that can no longer accept work.
-ISOLATE_LOSS_REASONS = frozenset((
-    'agent_lease_expired', 'agent_quit', 'agent_restarted', 'battery', 'cancellation_failed', 'cancellation_unconfirmed', 'capacity_reduced',
-    'cleanup_failed', 'cleanup_unconfirmed', 'computer_deleted', 'credential_rotated',
-    'disabled', 'disk_unavailable', 'isolate_lost', 'lease_expired', 'logout', 'memory_pressure',
-    'run_timeout', 'sleep', 'snapshot_timeout', 'thermal', 'user_switched',
-))
+CHUNK_BYTES = 512 * 1024
+# Allow two JSON bytes per command character removed during argv splitting.
+JSON_BYTES = (2 << 20) + 2 * 65_536
+
+
+def _constant(_value: str) -> NoReturn:
+    raise ValueError('Non-finite JSON constant.')
+
+
+def _unique(pairs: List[Tuple[str, object]]) -> Dict[str, object]:
+    parsed = dict(pairs)
+    if len(parsed) != len(pairs):
+        raise ValueError('Duplicate JSON key.')
+    return parsed
+
+
+def decode_json(data: bytes) -> object:
+    return cast(object, json.loads(data.decode('utf-8'), object_pairs_hook=_unique, parse_constant=_constant))
 
 
 def object_value(value: object) -> Dict[str, object]:
@@ -42,27 +49,6 @@ def text(value: object) -> str:
 
 def optional_text(value: object) -> Optional[str]:
     return None if value is None else text(value)
-
-
-def isolate_failure(reason: object) -> Optional[IsolateLostError]:
-    if isinstance(reason, str) and reason in ISOLATE_LOSS_REASONS:
-        return IsolateLostError(f'The API reports that the isolate was lost ({reason}).')
-    return None
-
-
-def command_isolate_failure(status: str, reason: Optional[str]) -> Optional[IsolateLostError]:
-    if status == 'isolate_failed':
-        return isolate_failure(reason) or IsolateLostError('The API reports that the isolate failed.')
-    if status in ('cancel_requested', 'cancelled', 'completed', 'failed', 'timed_out'):
-        if reason == 'isolate_expired':
-            loss: IsolateLostError = IsolateLeaseExpiredError('The API reports that the isolate lease expired during the command.')
-            loss._evidence = _LossEvidence.PENDING_EXPIRY_CANCELLATION if status == 'cancel_requested' else _LossEvidence.TERMINAL_EXPIRY_CANCELLATION
-            return loss
-        if reason == 'isolate_deleted':
-            loss = IsolateLostError('The API reports that the isolate was destroyed during the command.')
-            loss._evidence = _LossEvidence.COMMAND_ISOLATE_DELETION
-            return loss
-    return None
 
 
 def identifier(value: object) -> str:

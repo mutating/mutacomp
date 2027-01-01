@@ -7,17 +7,16 @@ import os
 import stat
 import sys
 import threading
-import time
+import tracemalloc
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 from io import BytesIO
 from tarfile import open as open_tar
-from types import SimpleNamespace
 from uuid import uuid4
 
 import httpx
 import pytest
-from cantok import DefaultToken, SimpleToken, TimeoutToken
+from cantok import SimpleToken, TimeoutToken
 from throng import throng
 from throng.errors import (
     CannotInstallDependencyError,
@@ -26,10 +25,10 @@ from throng.errors import (
     PreparationCommandFailedError,
 )
 
-from mutacomp import MutacompManager, Settings, manager as manager_module
+from mutacomp import MutacompManager, Settings
 from mutacomp.errors import (
-    APIError,
     CancellationTimeoutError,
+    ChannelProtocolError,
     IsolateClosedError,
     IsolateUnavailableError,
     MetadataError,
@@ -38,16 +37,6 @@ from mutacomp.errors import (
     ProtocolError,
     StateError,
 )
-from mutacomp.isolate import _Lease
-
-
-def result(api, status='completed', **changes):
-    """Construct an API result independently of the plugin's deserializer."""
-    payload = {'command_id': api.command_id, 'success': status == 'completed', 'returncode': 0,
-               'stdout': 'out', 'stderr': '', 'error': None,
-               'stdout_artifact_id': None, 'stderr_artifact_id': None}
-    payload.update(changes)
-    return httpx.Response(200, json=[{'id': api.command_id, 'status': status, 'result': payload}])
 
 
 @pytest.mark.parametrize(('mode', 'exact_cap'), [(0o644, False), (0o755, False), (0o755, True)])
@@ -122,12 +111,20 @@ def test_fixed_runtime_resources_and_command_settings(resources, expected, timeo
         assert (body['cpu_millis'], body['memory_bytes'], body['disk_bytes']) == expected
         assert body['image'] == configured.settings.image
         assert body['retry_allowed'] is False
-        upload = next(r for r in api_stub.requests if r.url.path == '/v1/artifacts')
-        assert upload.headers['Content-Type'] == 'application/octet-stream'
+        assert 'state_artifact_id' not in body
+        assert body['transfer'] == {
+            'size': 5, 'sha256': hashlib.sha256(b'state').hexdigest(),
+            'client_candidates': api_stub.channels[0].candidates,
+            'transfer_timeout': 600, 'provisioning_timeout': 600,
+        }
+        assert api_stub.channels[0].archive == b'state'
+        assert not any(r.url.path == '/v1/artifacts' or '/commands' in r.url.path for r in api_stub.requests)
         assert 'company_id' not in body
         assert creates[0].headers['Idempotency-Key']
-        command = next(r for r in api_stub.requests if r.url.path.endswith('/commands'))
-        assert json.loads(command.content) == {'command': 'echo hello', 'shell': False, 'cwd': '.', 'env': {}, 'timeout_seconds': timeout}
+        command, = api_stub.commands
+        assert command == {'op': 'run', 'id': output.id, 'command': 'echo hello', 'shell': False, 'cwd': '.', 'env': {}, 'timeout_seconds': timeout}
+        assert api_stub.operations[-1] == {'op': 'ack', 'id': output.id}
+        assert [request.url.path for request in api_stub.requests].count('/v1/artifacts/limit') == 1
         assert api_stub.requests[0].url.path == '/v1/auth/check'
     finally:
         isolate.kill()
@@ -140,18 +137,19 @@ def test_runtime_has_no_settings_override():
             Settings(**{name: 'other'})
 
 
-@pytest.mark.parametrize('status', ['completed', 'failed', 'cancelled', 'timed_out', 'isolate_failed'])
+@pytest.mark.parametrize('status', ['completed', 'failed', 'cancelled', 'timed_out'])
 def test_terminal_results_and_standard_throng_exception_mode(status, configured, api_stub):
     """Preserve server truth even for cancellation and process-launch failure."""
-    api_stub.routes['POST', '/v1/commands/results'] = lambda _request: result(
-        api_stub, status, success=False, returncode=None, stdout=None, stderr='failure', error='failed',
+    code = 1 if status == 'completed' else None
+    api_stub.on_send['run'] = lambda peer, message: peer.result(
+        message, status=status, returncode=code, stdout=b'', stderr=b'failure', error='failed',
     )
     with configured.scope as isolate:
         output = isolate.run('false')
         assert not output.success
-        assert output.returncode is None
+        assert output.returncode == code
         assert output.stderr == 'failure'
-        assert output.stdout is None
+        assert output.stdout == ''
         assert output.error == 'failed'
         assert output.status == status
     with configured.scope as isolate, pytest.raises(NotSuccessfulRunError) as caught:
@@ -159,33 +157,28 @@ def test_terminal_results_and_standard_throng_exception_mode(status, configured,
     assert caught.value.result.status == status
 
 
-@pytest.mark.parametrize('mutation', ['null', 'unknown_status', 'wrong_id', 'bad_bool', 'bad_returncode', 'failed_true_returncode', 'failed_false_returncode', 'missing_result', 'bad_stdout', 'bad_stderr', 'bad_error'])
-def test_malformed_command_responses_are_not_success(mutation, configured, api_stub):
-    """Prevent malformed output/diagnostics or mismatched replies from becoming successful results."""
-    def malformed(_request):
-        payload = json.loads(result(api_stub).content)
-        if mutation == 'null':
-            return httpx.Response(200, json=None)
-        if mutation == 'unknown_status':
-            payload[0]['status'] = 'future_unknown_state'
-        elif mutation == 'wrong_id':
-            payload[0]['id'] = str(uuid4())
-        elif mutation == 'bad_bool':
-            payload[0]['result']['success'] = 'true'
-        elif mutation == 'bad_returncode':
-            payload[0]['result']['returncode'] = True
-        elif mutation == 'failed_true_returncode':
-            payload[0]['result'].update(success=False, returncode=True)
-        elif mutation == 'failed_false_returncode':
-            payload[0]['result'].update(success=False, returncode=False)
-        elif mutation == 'missing_result':
-            payload[0]['result'] = None
-        elif mutation in ('bad_stdout', 'bad_stderr', 'bad_error'):
-            payload[0]['result'][mutation[4:]] = {'invalid': 'object'}
-        return httpx.Response(200, json=payload)
-    api_stub.routes['POST', '/v1/commands/results'] = malformed
-    with configured.scope as isolate, pytest.raises(ProtocolError):
-        isolate.run('echo hello')
+@pytest.mark.parametrize('reason', [None, 'guest declined'])
+def test_launch_refusal_has_no_process_streams(reason, configured, api_stub):
+    """No process ran on a confirmed refusal. A later process can produce two genuine empty strings."""
+    def respond(peer, row):
+        if row['command'] == 'refused':
+            peer.result(row, status='failed', returncode=None, error=reason, stdout=b'', stderr=b'')
+        else:
+            peer.result(row, stdout=b'', stderr=b'', returncode=1)
+
+    api_stub.on_send['run'] = respond
+    with configured.scope(state=b'x') as isolate:
+        output = isolate.run('refused')
+        with pytest.raises(NotSuccessfulRunError) as caught:
+            isolate.run('refused', exception=True)
+        for result in (output, caught.value.result):
+            assert result.returncode is result.stdout is result.stderr is None
+            assert result.stdout_bytes is result.stderr_bytes is None
+            assert result.error == (reason or 'Command launch failed')
+        completed = isolate.run('empty')
+        assert completed.returncode == 1
+        assert completed.stdout == completed.stderr == ''
+    assert len(api_stub.channels) == 1
 
 
 def test_cancel_before_create_does_not_contact_server(configured, api_stub):
@@ -202,304 +195,7 @@ def test_cancel_before_run_does_not_submit_command(configured, api_stub):
         assert not output.success
         assert output.killed_by_token
         assert output.returncode is None
-        assert not any(r.url.path.endswith('/commands') for r in api_stub.requests)
-
-
-@pytest.mark.parametrize(('pending_status', 'operation'), [
-    ('queued', 'run'), ('dispatched', 'run'), ('running', 'run'), ('cancel_requested', 'run'), ('running', 'install'),
-])
-def test_cancellation_waits_for_confirmation_and_preserves_winning_completion(pending_status, operation, configured, api_stub):
-    """Prevent losing install cancellation tokens or treating a cancellation acknowledgement as completion."""
-    token = SimpleToken()
-    cancel_seen = threading.Event()
-    polls = []
-    def cancel(_request):
-        cancel_seen.set()
-        return httpx.Response(202, json=[{'id': api_stub.command_id, 'status': 'cancel_requested'}])
-    def poll(request):
-        polls.append(request)
-        assert len(polls) < 100, 'The remote command never received cancellation.'
-        token.cancel()
-        if cancel_seen.is_set() and len(polls) > 2:
-            return result(api_stub, stdout='completed despite cancellation')
-        return httpx.Response(200, json=[{'id': api_stub.command_id, 'status': pending_status, 'result': None}])
-    api_stub.routes['POST', '/v1/commands/results'] = poll
-    api_stub.routes['POST', '/v1/commands/cancel'] = cancel
-    with configured.scope as isolate:
-        output = getattr(isolate, operation)('work', token=token)
-        assert cancel_seen.is_set()
-        if operation == 'run':
-            assert output.success
-            assert output.stdout == 'completed despite cancellation'
-        else:
-            assert output is None
-        assert len(polls) > 2
-
-
-@pytest.mark.parametrize(('terminal', 'late_failure'), [
-    (True, None), (False, None), (False, 403), (False, httpx.ConnectTimeout), (False, httpx.ReadError),
-])
-def test_stalled_cancellation_does_not_hide_completion_or_timeout(terminal, late_failure, configured, api_stub):
-    configured.settings.cancellation_timeout = 10 if terminal else 0.025
-    configured.settings.retry_attempts = 1
-    token = SimpleToken()
-    cancelling, release_cancel = threading.Event(), threading.Event()
-    cancellations = []
-
-    def cancel(request):
-        cancellations.append(request)
-        if len(cancellations) == 1:
-            cancelling.set()
-            assert release_cancel.wait(5)
-            if late_failure == 403:
-                return httpx.Response(403)
-            if late_failure is not None:
-                raise late_failure('The original cancellation failed.', request=request)
-        return httpx.Response(202, json=[{
-            'id': api_stub.command_id, 'isolate_id': api_stub.isolate_id,
-            'status': 'completed' if terminal else 'cancel_requested',
-            'cancel_reason': None if terminal else 'user',
-        }])
-
-    def poll(_request):
-        token.cancel()
-        assert cancelling.wait(3)
-        if terminal:
-            return result(api_stub)
-        return httpx.Response(200, json=[{'id': api_stub.command_id, 'status': 'cancel_requested', 'result': None}])
-
-    api_stub.routes['POST', '/v1/commands/cancel'] = cancel
-    api_stub.routes['POST', '/v1/commands/results'] = poll
-    with configured.scope as isolate, ThreadPoolExecutor(max_workers=1) as executor:
-        running = executor.submit(isolate.run, 'work', token=token)
-        try:
-            if terminal:
-                assert running.result(timeout=2).success
-            else:
-                with pytest.raises(CancellationTimeoutError):
-                    running.result(timeout=2)
-            assert len(cancellations) == 1
-        finally:
-            release_cancel.set()
-        if not terminal:
-            isolate._lease.thread.join(2)
-            assert not isolate._lease.thread.is_alive()
-            assert len(cancellations) == (2 if late_failure in (httpx.ConnectTimeout, httpx.ReadError) else 1)
-
-
-@pytest.mark.parametrize('poll_interval', [0.01, 60])
-def test_unconfirmed_cancellation_is_bounded(poll_interval, configured, api_stub):
-    """Prevent a long polling pause from hiding an expired cancellation budget."""
-    configured.settings.cancellation_timeout = 0.05
-    configured.settings.poll_interval = poll_interval
-    api_stub.routes['POST', '/v1/isolates'] = lambda _request: httpx.Response(202, json={
-        'id': api_stub.isolate_id, 'computer_id': api_stub.computer_id, 'status': 'ready',
-        'expires_at': (datetime.now(timezone.utc) + timedelta(seconds=0.6)).isoformat(),
-    })
-    cancel_seen = threading.Event()
-    def cancel(_request):
-        cancel_seen.set()
-        return httpx.Response(202)
-    api_stub.routes['POST', '/v1/commands/cancel'] = cancel
-    api_stub.routes['POST', '/v1/commands/results'] = lambda _request: httpx.Response(
-        200, json=[{'id': api_stub.command_id, 'status': 'running', 'result': None}],
-    )
-    token = SimpleToken()
-    def command(_request):
-        token.cancel()
-        return httpx.Response(202, json={'id': api_stub.command_id, 'queued_deadline': (datetime.now(timezone.utc) + timedelta(seconds=60)).isoformat()})
-    api_stub.routes['POST', f'/v1/isolates/{api_stub.isolate_id}/commands'] = command
-    with configured.scope as isolate, ThreadPoolExecutor(max_workers=1) as pool:
-        execution = pool.submit(isolate.run, 'work', token=token)
-        try:
-            assert cancel_seen.wait(2)
-            with pytest.raises(CancellationTimeoutError):
-                execution.result(timeout=2)
-        finally:
-            isolate._lease.stop.set()
-
-
-def test_failed_provisioning_is_cleaned_up(configured, api_stub):
-    """A known remote allocation is destroyed when provisioning fails."""
-    api_stub.routes['POST', '/v1/isolates'] = lambda _request: httpx.Response(202, json={'id': api_stub.isolate_id, 'status': 'failed'})
-    with pytest.raises(IsolateUnavailableError):
-        configured.get(b'state')
-    assert any(r.method == 'DELETE' and r.url.path.endswith(api_stub.isolate_id) for r in api_stub.requests)
-
-
-@pytest.mark.parametrize('poll_interval', [0.01, 60])
-def test_provisioning_timeout_is_bounded_and_cleaned_up(poll_interval, configured, api_stub, monkeypatch):
-    """Protect the provisioning budget from long sleeps and prevent client or worker leaks."""
-    workers = []
-    original_start = _Lease.start
-    def start(worker):
-        workers.append(worker)
-        original_start(worker)
-    monkeypatch.setattr(_Lease, 'start', start)
-    configured.settings.operation_timeout = 0.03
-    configured.settings.poll_interval = poll_interval
-    clock = [0.0]
-    def sleep(delay):
-        assert delay <= configured.settings.operation_timeout
-        clock[0] += delay
-    monkeypatch.setattr(manager_module, 'time', SimpleNamespace(perf_counter=lambda: clock[0], sleep=sleep))
-    for method, path in [('POST', '/v1/isolates'), ('GET', f'/v1/isolates/{api_stub.isolate_id}')]:
-        api_stub.routes[method, path] = lambda _request: httpx.Response(202, json={'id': api_stub.isolate_id, 'status': 'provisioning', 'expires_at': '2099-01-01T00:00:00Z'})
-    try:
-        with pytest.raises(OperationTimeoutError):
-            configured.get(b'state')
-        assert any(r.method == 'DELETE' for r in api_stub.requests)
-        assert len(workers) == 1
-        assert not workers[0].thread.is_alive()
-        assert workers[0].api._client.is_closed
-    finally:
-        for worker in workers:
-            worker.close()
-            worker.api.close()
-
-
-@pytest.mark.parametrize('phase', ['idle', 'running'])
-def test_lease_renewal_is_independent_of_command_execution(phase, configured, api_stub):
-    """Prevent ignored renewal expiry or canceling a running command when only its queue window elapsed."""
-    configured.settings.renew_interval = 0.02
-    heartbeat = threading.Condition()
-    renewals = 0
-    def renew(_request):
-        nonlocal renewals
-        with heartbeat:
-            renewals += 1
-            heartbeat.notify_all()
-        return httpx.Response(200, headers={'Date': 'Tue, 08 Dec 2026 12:00:00 GMT'}, json={'id': api_stub.isolate_id, 'expires_at': '2099-01-01T00:00:00Z'})
-    def poll(_request):
-        nonlocal renewals
-        with heartbeat:
-            renewals = 0
-            assert heartbeat.wait_for(lambda: renewals >= 2, timeout=2)
-        return result(api_stub)
-    if phase == 'running':
-        api_stub.routes['POST', '/v1/isolates/' + api_stub.isolate_id + '/commands'] = lambda _request: httpx.Response(202, json={
-            'id': api_stub.command_id, 'queued_deadline': (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat(),
-        })
-        api_stub.routes['POST', '/v1/commands/results'] = poll
-    api_stub.routes['POST', f'/v1/isolates/{api_stub.isolate_id}/renew'] = renew
-    with configured.scope as isolate:
-        if phase == 'running':
-            assert isolate.run('work').success
-        with heartbeat:
-            assert heartbeat.wait_for(lambda: renewals >= 2, timeout=2)
-        assert isolate._lease.deadline > time.perf_counter() + 86400
-        assert not any(r.url.path == '/v1/commands/cancel' for r in api_stub.requests)
-    before = len(api_stub.requests)
-    time.sleep(0.05)
-    assert len(api_stub.requests) == before
-
-
-def test_cancellation_observes_a_command_accepted_during_renewal(configured, api_stub, monkeypatch):
-    configured.settings.renew_interval = 0.02
-    renewing, release_renewal, next_wait, cancelled = (threading.Event() for _ in range(4))
-    token = SimpleToken()
-    cancelled_before_wait = []
-    original_wait = _Lease._wait
-
-    def wait(lease):
-        if release_renewal.is_set() and not next_wait.is_set():
-            cancelled_before_wait.append(cancelled.is_set())
-            next_wait.set()
-        return original_wait(lease)
-
-    def renew(_request):
-        renewing.set()
-        assert release_renewal.wait(3)
-        return httpx.Response(200, json={
-            'id': api_stub.isolate_id, 'computer_id': api_stub.computer_id, 'status': 'ready',
-            'expires_at': '2099-01-01T00:00:00Z',
-        })
-
-    def cancel(_request):
-        cancelled.set()
-        return httpx.Response(202, json=[{
-            'id': api_stub.command_id, 'isolate_id': api_stub.isolate_id,
-            'status': 'cancelled', 'cancel_reason': 'user',
-        }])
-
-    def poll(_request):
-        token.cancel()
-        release_renewal.set()
-        assert next_wait.wait(3)
-        if cancelled_before_wait[0]:
-            return result(api_stub, 'cancelled', returncode=None)
-        return result(api_stub)  # The executor picked up the command before the next worker cycle.
-
-    monkeypatch.setattr(_Lease, '_wait', wait)
-    api_stub.routes['POST', f'/v1/isolates/{api_stub.isolate_id}/renew'] = renew
-    api_stub.routes['POST', '/v1/commands/cancel'] = cancel
-    api_stub.routes['POST', '/v1/commands/results'] = poll
-    with configured.scope as isolate:
-        try:
-            assert renewing.wait(3)
-            output = isolate.run('work', token=token)
-            assert output.status == 'cancelled'
-            assert output.killed_by_token
-        finally:
-            release_renewal.set()
-
-
-def test_renewal_failure_unblocks_waiting_command(configured, api_stub):
-    """Fail a waiting command on lease loss without racing isolate allocation."""
-    configured.settings.renew_interval = 0.02
-    def poll(_request):
-        api_stub.routes['POST', f'/v1/isolates/{api_stub.isolate_id}/renew'] = lambda _request: httpx.Response(409)
-        return httpx.Response(200, json=[{'id': api_stub.command_id, 'status': 'running', 'result': None}])
-    api_stub.routes['POST', '/v1/commands/results'] = poll
-    with configured.scope as isolate, pytest.raises((IsolateUnavailableError, APIError)):
-        isolate.run('work')
-
-
-@pytest.mark.parametrize('phase', ['run', 'prepare', 'packages', 'pool', 'pool-reuse'])
-@pytest.mark.parametrize('delete_status', [202, 404])
-def test_manager_retries_in_new_isolate_when_lease_expires(phase, delete_status, configured, api_stub):
-    """Exercise expiry before command acceptance in execution, setup, and both pool modes."""
-    configured.settings.renew_interval = 60
-    if phase == 'prepare':
-        configured.prepare = ['setup']
-    elif phase == 'packages':
-        configured.packages = ['example']
-
-    first_id, replacement_id = api_stub.isolate_id, str(uuid4())
-    isolate_ids = iter((first_id, replacement_id))
-    initial_expiry = '2026-12-08T12:00:20Z'
-
-    def allocate(_request):
-        api_stub.isolate_id = next(isolate_ids)
-        return httpx.Response(202, headers={'Date': 'Tue, 08 Dec 2026 12:00:00 GMT'}, json={
-            'id': api_stub.isolate_id, 'computer_id': api_stub.computer_id,
-            'status': 'ready', 'expires_at': initial_expiry if api_stub.isolate_id == first_id else '2099-01-01T00:00:00Z',
-        })
-
-    api_stub.routes['POST', '/v1/isolates'] = allocate
-    first_commands = f'/v1/isolates/{first_id}/commands'
-    api_stub.routes['POST', first_commands] = lambda _request: httpx.Response(409, json={'detail': 'Isolate is not ready'})
-    api_stub.routes['GET', f'/v1/isolates/{first_id}'] = lambda _request: httpx.Response(200, headers={'Date': 'Tue, 08 Dec 2026 12:00:21 GMT'}, json={
-        'id': first_id, 'status': 'ready', 'expires_at': initial_expiry,
-    })
-    api_stub.routes['DELETE', f'/v1/isolates/{first_id}'] = lambda _request: httpx.Response(delete_status)
-    if phase in ('pool', 'pool-reuse'):
-        pool = configured.pool(size=1, reuse=phase == 'pool-reuse', infrastructure_retries=1, state=b'state')
-        try:
-            future = pool.run('work')
-        finally:
-            pool.kill()
-        assert future.done.is_set()
-        assert future.exception is None
-        outcome, = future.wait(exception=False)
-    else:
-        outcome = configured.run('work', infrastructure_retries=1, state=b'state')
-
-    assert outcome.success
-    assert sum(request.url.path == first_commands for request in api_stub.requests) == 1
-    assert [request.url.path for request in api_stub.requests if request.method == 'DELETE'] == [
-        f'/v1/isolates/{first_id}', f'/v1/isolates/{replacement_id}',
-    ]
+        assert not api_stub.commands
 
 
 def test_kill_is_idempotent_and_blocks_further_operations(configured, api_stub):
@@ -515,109 +211,24 @@ def test_kill_is_idempotent_and_blocks_further_operations(configured, api_stub):
             operation()
 
 
-@pytest.mark.parametrize(('pending_status', 'exact_cap'), [
-    (None, False), ('pending', False), ('dispatched', False), ('accepted', False), (None, True),
-])
-def test_snapshot_round_trip_and_checksum(pending_status, exact_cap, configured, api_stub):
-    """Prevent rejecting a snapshot at its size limit or valid intermediate states before completion."""
-    statuses = iter([pending_status, 'completed'] if pending_status else ['completed'])
-    polls = []
-    def poll(request):
-        polls.append(request)
-        return httpx.Response(200, json={'id': api_stub.operation_id, 'status': next(statuses), 'artifact_id': api_stub.artifact_id})
-    api_stub.routes['GET', '/v1/operations/' + api_stub.operation_id] = poll
-    with configured.scope as isolate:
-        if exact_cap:
-            configured.settings.max_artifact_bytes = len(api_stub.content)
-        assert isolate.read() == api_stub.content
-    assert len(polls) == (2 if pending_status else 1)
-    assert any(r.url.path.endswith('/snapshots') and r.headers.get('Idempotency-Key') for r in api_stub.requests)
-
-
-@pytest.mark.parametrize('phase', ['poll', 'logs'])
-def test_commands_on_one_isolate_are_serialized_through_result(phase, configured, api_stub):
-    """Prevent concurrent runs from replacing the pending command during polling or log retrieval."""
-    blocked, release, second_started = threading.Event(), threading.Event(), threading.Event()
-    submits = []
-    def submit(request):
-        submits.append(json.loads(request.content)['command'])
-        return httpx.Response(202, json={'id': api_stub.command_id, 'queued_deadline': '2099-01-01T00:00:00Z'})
-    def poll(_request):
-        if submits == ['first']:
-            if phase == 'poll':
-                blocked.set()
-                assert release.wait(3)
-            else:
-                return result(api_stub, stdout_artifact_id=api_stub.artifact_id)
-        return result(api_stub)
-    def download(_request):
-        blocked.set()
-        assert release.wait(3)
-        return httpx.Response(200, content=b'logs', headers={'X-Content-SHA256': hashlib.sha256(b'logs').hexdigest()})
-    def second(isolate):
-        second_started.set()
-        return isolate.run('second')
-    api_stub.routes['POST', '/v1/isolates/' + api_stub.isolate_id + '/commands'] = submit
-    api_stub.routes['POST', '/v1/commands/results'] = poll
-    api_stub.routes['GET', '/v1/artifacts/' + api_stub.artifact_id + '/content'] = download
-    with configured.scope as isolate, ThreadPoolExecutor(max_workers=2) as pool:
-        first = pool.submit(isolate.run, 'first')
-        try:
-            assert blocked.wait(2)
-            waiting = pool.submit(second, isolate)
-            assert second_started.wait(2)
-            with pytest.raises(FutureTimeout):
-                waiting.result(timeout=0.05)
-            assert submits == ['first']
-        finally:
-            release.set()
-        assert first.result(timeout=2).success
-        assert waiting.result(timeout=2).success
-    assert submits == ['first', 'second']
-
-
-@pytest.mark.parametrize('stream', ['stdout', 'stderr'])
-def test_output_artifact_overrides_inline_preview_and_keeps_binary(stream, configured, api_stub):
-    """Prevent either stream from losing full binary output or incorrectly retaining its inline preview."""
-    api_stub.content = b'full output\xff'
-    api_stub.routes['POST', '/v1/commands/results'] = lambda _request: result(
-        api_stub, **{stream: 'preview', stream + '_artifact_id': api_stub.artifact_id},
-    )
-    with configured.scope as isolate:
-        output = isolate.run('work')
-        assert getattr(output, stream) == 'full output\ufffd'
-        assert getattr(output, stream + '_bytes') == api_stub.content
-
-
-@pytest.mark.parametrize('failure', ['checksum', 'missing_checksum', 'oversize', 'oversize_stream'])
-def test_invalid_artifact_is_not_returned(failure, configured, api_stub, byte_stream):
-    """Prevent corrupt, unverifiable, or oversized artifacts from being returned."""
-    content = b'payload'
-    checksum = hashlib.sha256(b'other' if failure == 'checksum' else content).hexdigest()
-    headers = {} if failure == 'missing_checksum' else {'X-Content-SHA256': checksum}
-    api_stub.routes['GET', f'/v1/artifacts/{api_stub.artifact_id}/content'] = lambda _request: (
-        httpx.Response(200, stream=byte_stream([content[:4], content[4:]]), headers=headers)
-        if failure == 'oversize_stream' else httpx.Response(200, content=content, headers=headers)
-    )
-    with configured.scope as isolate:
-        if failure.startswith('oversize'):
-            configured.settings.max_artifact_bytes = len(content) - 1
-        with pytest.raises(ProtocolError):
-            isolate.read()
-
-
-@pytest.mark.parametrize(('phase', 'error'), [('prepare', PreparationCommandFailedError), ('packages', InterruptedInstallationError)])
+@pytest.mark.parametrize('phase', ['prepare', 'packages'])
 @pytest.mark.parametrize('entrypoint', ['direct', 'plugin'])
-def test_setup_failure_uses_throng_cleanup(phase, error, entrypoint, configured, api_stub):
-    """Prevent constructor or registered-plugin setup arguments from being dropped or leaking allocations."""
+@pytest.mark.parametrize('cleanup_status', [202, 403, 503])
+def test_setup_failure_uses_throng_cleanup(phase, entrypoint, configured, api_stub, cleanup_status):
+    """Preserve the failing setup command and close its resources even if deletion is rejected."""
+    error = PreparationCommandFailedError if phase == 'prepare' else InterruptedInstallationError
+    api_stub.routes['DELETE', '/v1/isolates/' + api_stub.isolate_id] = lambda _: httpx.Response(cleanup_status)
     manager = (
         MutacompManager(settings=configured.settings, **{phase: ['failing']}) if entrypoint == 'direct'
         else throng['mutacomp']('.', **{phase: ['failing']})['mutacomp']
     )
-    api_stub.routes['POST', '/v1/commands/results'] = lambda _request: result(api_stub, success=False, returncode=1)
-    with pytest.raises(error):
+    api_stub.on_send['run'] = lambda peer, message: peer.result(message, returncode=1, stdout=b'out')
+    with pytest.raises(error) as caught:
         manager.get(b'state')
+    assert caught.value.__cause__.result.stdout == 'out'
+    assert caught.value.__cause__.result.returncode == 1
     assert any(r.method == 'DELETE' for r in api_stub.requests)
+    assert api_stub.channels[0].closed
 
 
 @pytest.mark.parametrize('extra_package', [False, True])
@@ -628,13 +239,13 @@ def test_package_installation_quotes_arguments_and_propagates_failure(extra_pack
     expected = ["python3 -m pip install --break-system-packages -- 'example>=1; echo bad'"] + (['python3 -m pip install --break-system-packages -- second-package'] if extra_package else [])
     with configured.scope as isolate:
         isolate.install(*packages)
-        commands = [json.loads(r.content)['command'] for r in api_stub.requests if r.url.path.endswith('/commands')]
+        commands = [message['command'] for message in api_stub.commands]
         assert commands == expected
-        api_stub.routes['POST', '/v1/commands/results'] = lambda _request: result(api_stub, success=False, returncode=1)
+        api_stub.on_send['run'] = lambda peer, message: peer.result(message, returncode=1, stdout=b'out')
         with pytest.raises(CannotInstallDependencyError) as caught:
             isolate.install('example', 'never-installed')
         assert str(caught.value) == "The installation of package 'example' failed (command: 'python3 -m pip install --break-system-packages -- example')."
-        commands = [json.loads(r.content)['command'] for r in api_stub.requests if r.url.path.endswith('/commands')]
+        commands = [message['command'] for message in api_stub.commands]
         assert commands == [*expected, 'python3 -m pip install --break-system-packages -- example']
 
 
@@ -645,7 +256,7 @@ def test_package_installation_quotes_arguments_and_propagates_failure(extra_pack
 def test_package_installation_failure_names_the_package_and_command(package, quoted, configured, api_stub):
     """Tell the user exactly which package and command failed to install."""
     command = f'python3 -m pip install --break-system-packages -- {quoted}'
-    api_stub.routes['POST', '/v1/commands/results'] = lambda _request: result(api_stub, success=False, returncode=1)
+    api_stub.on_send['run'] = lambda peer, message: peer.result(message, returncode=1, stdout=b'out')
     with configured.scope as isolate:
         with pytest.raises(CannotInstallDependencyError) as caught:
             isolate.install(package)
@@ -655,7 +266,7 @@ def test_package_installation_failure_names_the_package_and_command(package, quo
         assert caught.value.result.returncode == 1
         assert caught.value.result.stdout == 'out'
         assert caught.value.result.stderr == ''
-        commands = [json.loads(r.content)['command'] for r in api_stub.requests if r.url.path.endswith('/commands')]
+        commands = [message['command'] for message in api_stub.commands]
         assert commands == [command]
 
 
@@ -749,272 +360,328 @@ def test_unknown_future_benchmarks_do_not_break_metadata(field, configured, api_
         assert benchmarks.equivalent is None
 
 
-@pytest.mark.parametrize(('status', 'code'), [('failed', 0), ('cancelled', 0), ('completed', 1), ('completed', None)])
-def test_contradictory_success_flag_is_a_protocol_error(status, code, configured, api_stub):
-    """A success flag cannot turn a canceled or failed process into successful execution."""
-    api_stub.routes['POST', '/v1/commands/results'] = lambda _request: result(api_stub, status, success=True, returncode=code)
-    with configured.scope as isolate, pytest.raises(ProtocolError):
+@pytest.mark.parametrize('entrypoint', ['get', 'run', 'chain', 'scope'])
+def test_per_request_timeout_overrides_leave_settings_unchanged(entrypoint, configured, api_stub):
+    """Allocation and transfer have distinct budgets, including on nested requests."""
+    settings = configured.settings
+    settings.provisioning_timeout = 777
+    settings.transfer_timeout = 444
+    overrides = {'provisioning_timeout': 321, 'transfer_timeout': 123}
+    if entrypoint == 'get':
+        configured.get(b'small', **overrides).kill()
+    elif entrypoint == 'run':
+        assert configured.run('work', **overrides).success
+    elif entrypoint == 'chain':
+        assert configured.chain('work', **overrides)[0].success
+    else:
+        with configured.scope(**overrides):
+            pass
+    configured.get(b'default').kill()
+    transfers = [json.loads(request.content)['transfer'] for request in api_stub.requests if request.url.path == '/v1/isolates']
+    assert [(row['provisioning_timeout'], row['transfer_timeout']) for row in transfers] == [(321, 123), (777, 444)]
+
+
+@pytest.mark.parametrize('options', [
+    {field: value} for field in ('provisioning_timeout', 'transfer_timeout') for value in (False, 0, 86401, 1.5)
+])
+@pytest.mark.parametrize('method', ['get', 'run', 'chain', 'scope'])
+def test_invalid_timeout_override_fails_before_allocation(method, options, configured, api_stub, monkeypatch):
+    """Reject invalid overrides before even prompting for a token or packing an implicit snapshot."""
+    monkeypatch.setattr(configured, '_credential', lambda: pytest.fail('accessed credentials'))
+    monkeypatch.setattr(configured, 'read', lambda: pytest.fail('packed state'))
+
+    def allocate():
+        if method == 'scope':
+            with configured.scope(**options):
+                pytest.fail('entered scope')
+        else:
+            getattr(configured, method)(b'state' if method == 'get' else 'work', **options)
+
+    with pytest.raises(ValueError, match='Allocation timeouts'):
+        allocate()
+    assert not api_stub.requests
+
+
+@pytest.mark.parametrize('limit', [True, -1, 0, 1.0, {'bytes': 1024}, '1024', None])
+def test_limit_is_positive_integer_in_bytes(limit, configured, api_stub):
+    """A changed wire shape must never accidentally allow unbounded uploads."""
+    api_stub.limit = limit
+    with pytest.raises(ProtocolError):
+        configured.get(b'x')
+    assert not any(request.url.path == '/v1/isolates' for request in api_stub.requests)
+
+
+@pytest.mark.parametrize('local_limit', [None, 12, 13])
+def test_server_limit_applies_to_incoming_snapshots(local_limit, configured, api_stub):
+    """A snapshot one byte over the assigned limit must never receive an ACK."""
+    configured.settings.max_artifact_bytes = local_limit
+    api_stub.limit = 8
+    api_stub.content = b'x' * 9
+    with configured.scope(state=b'x') as isolate, pytest.raises(ChannelProtocolError):
+        isolate.read()
+    assert 'ack' not in [message['op'] for message in api_stub.operations]
+
+
+def test_upload_frames_do_not_copy_intermediate_state_slices(configured, api_stub):
+    """Budget one chunk for framing and check the offsets through a short tail.
+
+    Trace only between the state header and the first binary send. This
+    excludes both the original archive and the receiver's own copy.
+    """
+    state = b'a' * 524288 + b'b' * 524288 + b'!'
+    peaks = []
+
+    def watch(peer, header):
+        peer.state_header = header
+        send = peer.send
+
+        def first_frame(frame, timeout):
+            peaks.append(tracemalloc.get_traced_memory()[1])
+            tracemalloc.stop()
+            peer.send = send
+            send(frame, timeout)
+
+        peer.send = first_frame
+        tracemalloc.start()
+
+    if tracemalloc.is_tracing():
+        pytest.skip('The test needs its own allocation trace.')
+    api_stub.on_send['state'] = watch
+    try:
+        with configured.scope(state=state, transfer_timeout=2):
+            assert api_stub.channels[0].archive == state
+    finally:
+        tracemalloc.stop()
+    # Leave half a chunk for the header, timeout and Python bookkeeping.
+    assert len(peaks) == 1
+    assert 524288 <= peaks[0] < 524288 * 1.5
+
+
+@pytest.mark.parametrize('value', [b'', b'x', b'x' * 524288, b'x' * 524289], ids=['empty', 'one', 'chunk', 'boundary'])
+def test_explicit_state_and_snapshot_include_limit(value, configured, api_stub):
+    """The byte limit includes exactly the stated number of bytes, independent of disk size."""
+    api_stub.limit = max(len(value), 1)
+    api_stub.content = value
+    configured.settings.disk = 1 / 1024 ** 3
+    with configured.scope(state=value) as isolate:
+        assert api_stub.channels[0].archive == value
+        assert isolate.read() == value
+        assert api_stub.operations[-1]['op'] == 'ack'
+
+
+@pytest.mark.parametrize('field', ['id', 'op', 'size', 'negative', 'oversized', 'sha256', 'mismatch', 'prefix', 'empty', 'overflow', 'chunk_size'])
+def test_snapshot_validation_precedes_ack(field, configured, api_stub):
+    """A damaged or unbounded snapshot must never be acknowledged."""
+    def malformed(peer, message):
+        info = {'op': 'snapshot', 'id': message['id'], **peer.descriptor(b'x')}
+        info.update({
+            'id': {'id': str(uuid4())}, 'op': {'op': 'result'}, 'size': {'size': True},
+            'negative': {'size': -1}, 'oversized': {'size': api_stub.limit + 1},
+            'sha256': {'sha256': 'bad'}, 'mismatch': {'sha256': '0' * 64},
+            'chunk_size': {'size': 524289},
+        }.get(field, {}))
+        peer.control(**info)
+        peer.incoming.put({'prefix': b'Jx', 'empty': b'B', 'overflow': b'Bxx', 'chunk_size': b'B' + b'x' * 524289}.get(field, b'Bx'))
+    api_stub.on_send['snapshot'] = malformed
+    with configured.scope as isolate, pytest.raises(ChannelProtocolError):
+        isolate.read()
+    assert 'ack' not in [message['op'] for message in api_stub.operations]
+
+
+@pytest.mark.parametrize('frame', [b'', b'B', b'J{', b'J\xff', b'J[]', b'J' + b'[' * 10000],
+                         ids=['empty', 'binary', 'bad_json', 'bad_utf8', 'array', 'depth'])
+def test_control_frame_is_bounded_json_object(frame, configured, api_stub):
+    """Malformed JSON cannot serve as a command receipt."""
+    api_stub.on_send['run'] = lambda peer, _: peer.incoming.put(frame)
+    with configured.scope as isolate, pytest.raises(ChannelProtocolError):
         isolate.run('work')
 
 
-@pytest.mark.parametrize('status', ['timed_out', 'cancelled'])
-@pytest.mark.parametrize('late_cancel', ['never', 'cancel_request', 'result', 'artifact'])
-def test_watchdog_cancellation_is_not_reported_as_user_token_cancellation(status, late_cancel, configured, api_stub):
-    """The watchdog's cause survives token cancellation after its decision, including log retrieval."""
-    configured.settings.command_timeout = 1
-    cancelled = threading.Event()
-    user_token = SimpleToken()
-    token = DefaultToken() if late_cancel == 'never' else user_token
-    api_stub.routes['POST', f'/v1/isolates/{api_stub.isolate_id}/commands'] = lambda _request: httpx.Response(202, json={'id': api_stub.command_id, 'queued_deadline': '2000-01-01T00:00:00Z'})
-    def cancel(_request):
-        assert token, 'The watchdog must initiate cancellation before the token expires.'
-        if late_cancel == 'cancel_request':
-            user_token.cancel()
-        cancelled.set()
-        return httpx.Response(202)
-    def poll(_request):
-        if not cancelled.is_set():
-            return httpx.Response(200, json=[{'id': api_stub.command_id, 'status': 'running', 'result': None}])
-        if late_cancel == 'result':
-            user_token.cancel()
-        return result(api_stub, status, stdout_artifact_id=api_stub.artifact_id)
-    def download(_request):
-        if late_cancel == 'artifact':
-            user_token.cancel()
-        return httpx.Response(200, content=api_stub.content, headers={'X-Content-SHA256': hashlib.sha256(api_stub.content).hexdigest()})
-    api_stub.routes['POST', '/v1/commands/cancel'] = cancel
-    api_stub.routes['POST', '/v1/commands/results'] = poll
-    api_stub.routes['GET', '/v1/artifacts/' + api_stub.artifact_id + '/content'] = download
+@pytest.mark.parametrize(('field', 'replacement'), [
+    ('op', 'snapshot'), ('id', '00000000-0000-4000-a000-000000000001'), ('status', 'unknown'), ('returncode', True),
+    ('returncode', '0'), ('returncode', None), ('error', 123), ('stdout', []), ('stderr', {}),
+    ('stdout', {'binary': 'false', 'size': 0, 'sha256': hashlib.sha256(b'').hexdigest()}),
+])
+def test_corrupt_command_never_passes_as_success(field, replacement, configured, api_stub):
+    """Replace one field in a completed result and ensure the client withholds its ACK."""
+    def malformed(peer, message):
+        empty = {'binary': False, **peer.descriptor(b'')}
+        info = {'op': 'result', 'id': message['id'], 'status': 'completed', 'returncode': 0,
+                'error': None, 'stdout': empty, 'stderr': empty}
+        info[field] = replacement
+        peer.control(**info)
+
+    api_stub.on_send['run'] = malformed
+    with configured.scope as isolate, pytest.raises(ProtocolError):
+        isolate.run('work')
+    assert 'ack' not in [message['op'] for message in api_stub.operations]
+
+
+def test_message_size_limit_is_checked_on_encoded_bytes(configured, api_stub):
+    """Escaped environment and tabs exceed two MiB before splitting the command.
+
+    The short argv sent to the guest fits. A much larger environment must
+    still be rejected locally without sending a second command.
+    """
+    env = {f'KEY{i}': '\x01' * 8192 for i in range(42)}
+    configured.settings.env = env
+    configured.settings.shell = False
+    command = 'printf' + '\t' * 60000 + 'ok'
+    with configured.scope as isolate:
+        assert isolate.run(command).success
+        assert api_stub.commands[0]['command'] == command
+        configured.settings.env = {str(index): '界' * 8192 for index in range(100)}
+        with pytest.raises(ValueError, match='size limit'):
+            isolate.run('never')
+    assert [row['env'] for row in api_stub.commands] == [env]
+
+
+@pytest.mark.parametrize('op', ['state', 'snapshot'])
+@pytest.mark.parametrize('no_space', [False, True])
+def test_space_failure_is_identified_without_leaking_arbitrary_peer_text(op, no_space, configured, api_stub):
+    """Disk space is checked by the guest even when the transport cap allows this archive."""
+    reason = (
+        'NoSpace: State archive does not fit on the isolate disk. Increase the disk allocation or reduce the archive size.'
+        if op == 'state' else 'Snapshot archive does not fit on the isolate disk. Increase the disk allocation or reduce the workspace size.'
+    ) if no_space else 'caller-supplied-secret'
+    def reject(peer, message):
+        if op == 'state':
+            peer.state_header = message
+        peer.control(op='error', kind=op, error=reason)
+    api_stub.on_send[op] = reject
+    error = StateError if op == 'state' else IsolateUnavailableError
+    with pytest.raises(error) as caught, configured.scope as isolate:
+        isolate.read()
+    if no_space:
+        assert 'archive does not fit' in str(caught.value)
+    assert 'caller-supplied-secret' not in str(caught.value)
+    assert api_stub.channels[0].closed
+
+
+def test_snapshot_timeout_uses_operation_deadline(configured, api_stub):
+    """A silent peer must not extend a snapshot deadline to the polling interval."""
+    configured.settings.operation_timeout = 0.02
+    configured.settings.poll_interval = 20
+    api_stub.on_send['snapshot'] = lambda _peer, _message: None
+    with configured.scope as isolate, pytest.raises(OperationTimeoutError):
+        isolate.read()
+
+
+@pytest.mark.parametrize('next_op', ['run', 'snapshot'])
+def test_commands_are_serialized_through_their_ack(next_op, configured, api_stub):
+    """Two threads must never consume each other's control or payload frames."""
+    begin = threading.Event()
+    release = threading.Event()
+    def run(peer, message):
+        if message['command'] == 'first':
+            begin.set()
+            assert release.wait(3)
+        peer.result(message, stdout=message['command'].encode())
+    api_stub.on_send['run'] = run
+    with configured.scope as isolate, ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(isolate.run, 'first')
+        assert begin.wait(2)
+        second = pool.submit(isolate.run, 'second') if next_op == 'run' else pool.submit(isolate.read)
+        try:
+            with pytest.raises(FutureTimeout):
+                second.result(timeout=0.05)
+        finally:
+            release.set()
+        assert first.result(timeout=2).stdout == 'first'
+        result = second.result(timeout=2)
+        if next_op == 'run':
+            assert result.stdout == 'second'
+        else:
+            assert result == api_stub.content
+    assert [message['op'] for message in api_stub.operations] == ['state', 'run', 'ack', next_op, 'ack']
+
+
+@pytest.mark.parametrize('status', ['completed', 'cancelled', 'timed_out'])
+def test_cancel_race_keeps_peer_terminal_outcome(status, configured, api_stub):
+    """Cancel just after submission and preserve the peer's final status and command ID."""
+    token = SimpleToken()
+    api_stub.on_send['run'] = lambda _peer, _message: token.cancel()
+    api_stub.on_send['cancel'] = lambda peer, message: peer.result(message, status=status, returncode=0)
     with configured.scope as isolate:
         output = isolate.run('work', token=token)
-        assert cancelled.is_set()
-        assert output.status == status
-        assert output.killed_by_token is False
-        assert output.stdout_bytes == api_stub.content
+    assert output.status == status
+    assert output.success == (status == 'completed')
+    assert output.killed_by_token == (status == 'cancelled')
+    assert [message['op'] for message in api_stub.operations] == ['state', 'run', 'cancel', 'ack']
+    assert {message['id'] for message in api_stub.operations[1:]} == {output.id}
 
 
-@pytest.mark.parametrize('failure', ['bad_deadline', 'uncertain_response'])
-def test_uncertain_submission_blocks_further_commands_and_cancels_known_id(failure, configured, api_stub):
-    submitted = []
-    def submit(request):
-        submitted.append(request)
-        if failure == 'uncertain_response':
-            raise httpx.ReadError('lost reply', request=request)
-        return httpx.Response(202, json={'id': api_stub.command_id, 'queued_deadline': 'invalid'})
-    api_stub.routes['POST', f'/v1/isolates/{api_stub.isolate_id}/commands'] = submit
-    expected = ProtocolError if failure == 'bad_deadline' else APIError
-    with configured.scope as isolate:
-        with pytest.raises(expected):
-            isolate.run('first')
-        before = len(submitted)
-        with pytest.raises(expected):
-            isolate.run('second')
-        assert len(submitted) == before
-        assert isolate._lease.stop.is_set()
-        cancelled = [r for r in api_stub.requests if r.url.path == '/v1/commands/cancel']
-        assert bool(cancelled) is (failure == 'bad_deadline')
-        if cancelled:
-            assert json.loads(cancelled[0].content) == {'ids': [api_stub.command_id]}
-
-
-def test_provisioning_renews_lease_and_transfers_worker_to_ready_isolate(configured, api_stub):
-    renewed = threading.Event()
-    configured.settings.renew_interval = 0.02
-    configured.settings.operation_timeout = 2.0
-    payload = {'id': api_stub.isolate_id, 'computer_id': api_stub.computer_id, 'status': 'provisioning', 'expires_at': '2099-01-01T00:00:00Z'}
-    api_stub.routes['POST', '/v1/isolates'] = lambda _request: httpx.Response(202, json=payload)
-    api_stub.routes['GET', '/v1/isolates/' + api_stub.isolate_id] = lambda _request: httpx.Response(200, json={**payload, 'status': 'ready' if renewed.is_set() else 'provisioning'})
-    def renew(_request):
-        renewed.set()
-        return httpx.Response(200, json=payload)
-    api_stub.routes['POST', '/v1/isolates/' + api_stub.isolate_id + '/renew'] = renew
-    with configured.scope as isolate:
-        assert renewed.is_set()
-        assert isolate._lease.thread.is_alive()
-        assert isolate.run('work').success
-    assert not isolate._lease.thread.is_alive()
-
-
-def test_provisioning_renew_failure_is_reported_and_cleaned_up(configured, api_stub):
-    configured.settings.renew_interval = 0.01
-    configured.settings.operation_timeout = 2.0
-    payload = {'id': api_stub.isolate_id, 'status': 'provisioning', 'expires_at': '2099-01-01T00:00:00Z'}
-    api_stub.routes['POST', '/v1/isolates'] = lambda _request: httpx.Response(202, json=payload)
-    api_stub.routes['GET', '/v1/isolates/' + api_stub.isolate_id] = lambda _request: httpx.Response(200, json=payload)
-    api_stub.routes['POST', '/v1/isolates/' + api_stub.isolate_id + '/renew'] = lambda _request: httpx.Response(409)
-    with pytest.raises(APIError) as caught:
-        configured.get(b'state')
-    assert caught.value.status_code == 409
-    assert any(r.method == 'DELETE' and r.url.path.endswith(api_stub.isolate_id) for r in api_stub.requests)
-
-
-@pytest.mark.parametrize('trigger', ['token', 'watchdog', 'inflight_error', 'detached_candidate'])
-def test_terminal_command_is_not_monitored_while_logs_download(trigger, configured, api_stub, monkeypatch):  # noqa: PLR0915 - deterministic lifecycle interleavings share the same gates.
-    """Only running commands are cancellable; stale cancel failures cannot poison a live lease."""
-    configured.settings.renew_interval = 0.01
-    configured.settings.retry_attempts = 1
-    candidate_seen, finish_candidate = threading.Event(), threading.Event()
-    monitor_thread = None
-
-    class PausingToken(SimpleToken):
-        def __bool__(self):
-            if trigger == 'detached_candidate' and threading.current_thread() is monitor_thread:
-                candidate_seen.set()
-                assert finish_candidate.wait(3)
-            return super().__bool__()
-
-    token = PausingToken()
-    download_started, finish_download = threading.Event(), threading.Event()
-    cancel_started, finish_cancel = threading.Event(), threading.Event()
-    renewal = threading.Condition()
-    renewals = 0
-    tracked = []
-
-    def renew(_request):
-        nonlocal renewals
-        with renewal:
-            renewals += 1
-            renewal.notify_all()
-        return httpx.Response(200, json={'id': api_stub.isolate_id, 'expires_at': '2099-01-01T00:00:00Z'})
-
-    def cancel(_request):
-        cancel_started.set()
-        if trigger == 'inflight_error':
-            assert finish_cancel.wait(3)
-        return httpx.Response(503)
-
-    def poll(_request):
-        if trigger == 'inflight_error':
-            token.cancel()
-            if not cancel_started.is_set():
-                return httpx.Response(200, json=[{'id': api_stub.command_id, 'status': 'running', 'result': None}])
-        if trigger == 'detached_candidate':
-            assert candidate_seen.wait(2)
-            token.cancel()
-        return result(api_stub, stdout='preview', stdout_artifact_id=api_stub.artifact_id)
-
-    def download(_request):
-        download_started.set()
-        assert finish_download.wait(3)
-        return httpx.Response(200, content=api_stub.content, headers={'X-Content-SHA256': hashlib.sha256(api_stub.content).hexdigest()})
-
-    api_stub.routes['POST', '/v1/isolates/' + api_stub.isolate_id + '/renew'] = renew
-    api_stub.routes['POST', '/v1/commands/cancel'] = cancel
-    api_stub.routes['POST', '/v1/commands/results'] = poll
-    api_stub.routes['GET', '/v1/artifacts/' + api_stub.artifact_id + '/content'] = download
-    with configured.scope as isolate, ThreadPoolExecutor(max_workers=1) as pool:
-        monitor_thread = isolate._lease.thread
-        original = isolate._lease.set_pending
-
-        def observe(pending):
-            if pending is not None:
-                tracked.append(pending)
-            original(pending)
-
-        monkeypatch.setattr(isolate._lease, 'set_pending', observe)
-        execution = pool.submit(isolate.run, 'work', token=token)
-        try:
-            assert download_started.wait(2)
-            with renewal:
-                before = renewals
-                if trigger == 'token':
-                    token.cancel()
-                elif trigger == 'watchdog':
-                    tracked[0].deadline = time.perf_counter() - 1
-                    tracked[0].cancel_deadline = time.perf_counter() - 1
-                elif trigger == 'detached_candidate':
-                    finish_candidate.set()
-                else:
-                    finish_cancel.set()
-                # Two heartbeats ensure the monitor has checked cancellation
-                # after the trigger; no sleep-based assertion can miss a slow worker.
-                assert renewal.wait_for(lambda: renewals >= before + 2, timeout=2)
-            assert cancel_started.is_set() is (trigger == 'inflight_error')
-            finish_download.set()
-            output = execution.result(timeout=2)
-            assert output.success
-            assert output.killed_by_token is False
-            assert isolate.run('next').success
-        finally:
-            finish_candidate.set()
-            finish_cancel.set()
-            finish_download.set()
-
-
-def test_active_command_cancellation_error_is_not_ignored(configured, api_stub):
-    """Only stale cancellation errors are irrelevant; a still-running command must fail closed."""
-    configured.settings.retry_attempts = 1
-    configured.settings.cancellation_timeout = 5.0
+def test_lost_cancellation_confirmation_is_bounded(configured, api_stub):
+    """A peer that never confirms cancellation must trigger the cancellation deadline."""
     token = SimpleToken()
-    polls = 0
-    def poll(_request):
-        nonlocal polls
-        polls += 1
-        assert polls < 200, 'The active command was never monitored for cancellation.'
-        token.cancel()
-        return httpx.Response(200, json=[{'id': api_stub.command_id, 'status': 'running', 'result': None}])
-    api_stub.routes['POST', '/v1/commands/results'] = poll
-    api_stub.routes['POST', '/v1/commands/cancel'] = lambda _request: httpx.Response(503)
-    with configured.scope as isolate, pytest.raises(APIError) as caught:
+    configured.settings.cancellation_timeout = 0.05
+    api_stub.on_send['run'] = lambda _peer, _message: token.cancel()
+    api_stub.on_send['cancel'] = lambda _peer, _message: None
+    with configured.scope as isolate, pytest.raises(CancellationTimeoutError):
         isolate.run('work', token=token)
-    assert caught.value.status_code == 503
 
 
-@pytest.mark.parametrize(('stream', 'failure'), [
-    ('stdout', 'missing'), ('stderr', 'missing'),
-    ('stdout', 'unavailable'), ('stderr', 'unavailable'),
-    ('stdout', 'checksum'), ('stderr', 'checksum'), ('stdout', 'malformed_result'),
-])
-def test_terminal_result_retrieval_error_preserves_isolate(stream, failure, configured, api_stub):
-    """A confirmed terminal command does not become uncertain when its logs cannot be read."""
-    configured.settings.renew_interval = 0.01
-    configured.settings.retry_attempts = 1
-    renewed = threading.Event()
-    def renew(_request):
-        renewed.set()
-        return httpx.Response(200, json={'id': api_stub.isolate_id, 'expires_at': '2099-01-01T00:00:00Z'})
-    api_stub.routes['POST', '/v1/isolates/' + api_stub.isolate_id + '/renew'] = renew
-    values = {stream + '_artifact_id': api_stub.artifact_id}
-    if failure == 'malformed_result':
-        values['success'] = 'invalid'
-    api_stub.routes['POST', '/v1/commands/results'] = lambda _request: result(api_stub, **values)
-    code = 404 if failure == 'missing' else 503
-    api_stub.routes['GET', '/v1/artifacts/' + api_stub.artifact_id + '/content'] = lambda _request: (
-        httpx.Response(200, content=b'corrupt', headers={'X-Content-SHA256': 'incorrect'})
-        if failure == 'checksum' else httpx.Response(code)
-    )
-    expected = ProtocolError if failure in ('checksum', 'malformed_result') else APIError
-    with configured.scope as isolate:
-        with pytest.raises(expected):
-            isolate.run('finished')
-        assert not isolate._lease.stop.is_set()
-        assert not any(r.url.path == '/v1/commands/cancel' for r in api_stub.requests)
-        renewed.clear()
-        assert renewed.wait(2)
-        api_stub.routes.pop(('POST', '/v1/commands/results'))
-        assert isolate.run('next').success
-    assert sum(r.url.path.endswith('/commands') for r in api_stub.requests) == 2
+@pytest.mark.parametrize('entry', ['run', 'chain', 'scope', 'pool', 'reuse'])
+def test_implicit_upload_checks_policy_before_copying_sparse_file(entry, configured, api_stub, tmp_path, monkeypatch):
+    """Reject a known oversized file before copying its contents into memory.
 
+    Even a file exactly as large as the limit cannot fit its tar header.
+    Trap addfile after tarfile has identified the entry, before data is copied.
+    """
+    source = tmp_path / 'disk.img'
+    api_stub.limit = 32768
+    configured.path = tmp_path
 
-@pytest.mark.parametrize('mismatch', ['envelope', 'result'])
-def test_result_identity_error_still_blocks_further_execution(mismatch, configured, api_stub):
-    def poll(_request):
-        payload = json.loads(result(api_stub).content)
-        if mismatch == 'envelope':
-            payload[0]['id'] = str(uuid4())
+    def unexpected_copy(*_args, **_kwargs):
+        pytest.fail('started copying an oversized file')
+
+    monkeypatch.setattr('tarfile.TarFile.addfile', unexpected_copy)
+
+    def execute():
+        if entry == 'scope':
+            with configured.scope:
+                pytest.fail('allocated an oversized state')
+        elif entry in ('pool', 'reuse'):
+            with configured.pool(size=1, reuse=entry == 'reuse'):
+                pytest.fail('created a pool for an oversized state')
         else:
-            payload[0]['result']['command_id'] = str(uuid4())
-        return httpx.Response(200, json=payload)
-    api_stub.routes['POST', '/v1/commands/results'] = poll
-    api_stub.routes['POST', '/v1/commands/statuses'] = lambda _request: httpx.Response(200, json=[{
-        'id': api_stub.command_id, 'isolate_id': api_stub.isolate_id, 'status': 'completed',
-    }])
-    with configured.scope as isolate:
-        with pytest.raises(ProtocolError):
-            isolate.run('work')
-        before = len(api_stub.requests)
-        with pytest.raises(ProtocolError):
-            isolate.run('next')
-        assert len(api_stub.requests) == before
-        assert isolate._lease.stop.is_set()
-    assert not any(request.url.path == '/v1/commands/statuses' for request in api_stub.requests)
+            getattr(configured, entry)('work')
+
+    for size in (api_stub.limit + 1, api_stub.limit):
+        with source.open('wb') as output:
+            output.truncate(size)
+        start = len(api_stub.requests)
+        with pytest.raises(StateError, match='limit'):
+            execute()
+        assert any(r.url.path.endswith('/artifacts/limit') for r in api_stub.requests[start:])
+        assert not api_stub.channels
+
+
+@pytest.mark.parametrize('reuse', [True, False])
+def test_pool_limit_is_checked_for_implicit_packing_only(reuse, configured, api_stub, tmp_path):
+    """Only pool construction that packs files needs a server policy.
+
+    Check the initial request separately from worker allocation. Supply
+    identical bytes explicitly and ensure there is no extra API interaction.
+    """
+    configured.path = tmp_path
+    (tmp_path / 'source').write_bytes(b'bytes')
+    packed = configured.read()
+    with configured.pool(size=1, reuse=reuse, state=packed) as explicit:
+        assert explicit.state is packed
+    assert not api_stub.requests
+    with configured.pool(size=1, reuse=reuse) as implicit:
+        assert implicit.state == packed
+        assert [r.url.path for r in api_stub.requests] == ['/v1/artifacts/limit']
+        future = implicit.run('work')
+        assert future.done.wait(3)
+        assert future.wait()[0].success
+    assert sum(r.url.path.endswith('/artifacts/limit') for r in api_stub.requests) == 2
+
+
+@pytest.mark.parametrize(('size', 'retries'), [(0, 1), (1, 0)])
+def test_invalid_pool_never_packs_or_requests_policy(size, retries, configured, api_stub):
+    """Throng's own parameter validation must precede any archive work or login."""
+    with pytest.raises(ValueError, match='at least 1'):
+        configured.pool(size=size, reuse=True, infrastructure_retries=retries)
+    assert not api_stub.requests

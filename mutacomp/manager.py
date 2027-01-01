@@ -1,19 +1,30 @@
-"""The throng manager defers credential checks until remote allocation."""
+"""Negotiate a data path for each allocation while keeping the manager local."""
 
 import hashlib
+import sys
 import time
-from contextlib import closing
+from contextlib import closing, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
-from datetime import datetime
 from pathlib import Path
 from types import TracebackType
-from typing import Callable, List, Optional, Set, Type, TypeVar, Union, cast
+from typing import (
+    Callable,
+    Dict,
+    List,
+    Optional,
+    Tuple,
+    Type,
+    TypeVar,
+    Union,
+    cast,
+)
 from uuid import uuid4
 
 from cantok import AbstractToken, DefaultToken
 from throng import AbstractManager
 from throng.abstracts.abstract_manager import ContextIsolateManager
+from throng.abstracts.pool.pool import IsolatePool
 from throng.abstracts.results import RunResultProtocol
 from throng.errors import (
     InfrastructureError,
@@ -21,195 +32,152 @@ from throng.errors import (
     PreparationCommandFailedError,
 )
 
-from mutacomp.api import API, Reply, ServerClock, isolate_observation
+from mutacomp.api import API, Reply
 from mutacomp.auth import Credentials, validate_token
+from mutacomp.callbacks import managed_call, record_callback_loss, token_allows
 from mutacomp.errors import (
     APIError,
+    ChannelProtocolError,
     InvalidTokenError,
-    IsolateLeaseExpiredError,
     IsolateLostError,
-    IsolateUnavailableError,
     KeyringError,
     MissingTokenError,
-    MutacompError,
-    OperationCancelledError,
-    OperationTimeoutError,
     PermissionDeniedError,
     ProtocolError,
     ServerUnavailableError,
     StateError,
-    _CommandUncertainty,
-    _IsolateCleanup,
-    _LeaseStateUnconfirmedError,
+    UnconfirmedResponseError,
 )
 from mutacomp.isolate import (
-    INFERRED_EXPIRY,
-    PROVISIONAL_EXPIRY,
+    ExceptionPolicy,
     MutacompIsolate,
-    _CallbackCommands,
-    _copy_exception_links,
-    _find_scope_failure,
-    _Lease,
-    _request_unavailable,
-    _ScopeReports,
+    _Attempt,
+    _merge_results,
+    with_command_policy,
 )
+from mutacomp.lease import Lease
 from mutacomp.models import Status
 from mutacomp.protocol import identifier
-from mutacomp.settings import Settings
+from mutacomp.settings import Settings, _timeout
 from mutacomp.state import read_state
+from mutacomp.transfer import (
+    Transfer,
+    check_allocation,
+    remaining,
+)
 
-_ExceptionPolicy = Union[bool, BaseException, Type[BaseException]]
-_PolicyResult = TypeVar('_PolicyResult')
-_UNCONFIRMED_SETUP_COMMAND = 'An accepted command from an allocation callback has an unconfirmed outcome.'
-
-
-def _with_command_exception_policy(exception: _ExceptionPolicy, perform: Callable[[_ExceptionPolicy], _PolicyResult]) -> _PolicyResult:
-    if isinstance(exception, (bool, BaseException)) and not isinstance(exception, IsolateLostError):
-        return perform(exception)
-    selected: Union[IsolateLostError, Type[BaseException]] = exception
-
-    class CommandPolicyError(Exception):
-        def __init__(self, message: str) -> None:
-            try:
-                original = selected if isinstance(selected, IsolateLostError) else selected(message)
-            except IsolateLostError as loss:
-                original = loss
-            if not isinstance(original, IsolateLostError):
-                raise original
-            self.original = original
-            super().__init__()
-            _copy_exception_links(self, original, '__cause__', '__context__', '__suppress_context__')
-
-    try:
-        return perform(CommandPolicyError)
-    except CommandPolicyError as error:
-        original = error.original
-    except BaseException as failure:
-        context = failure.__context__
-        if isinstance(context, CommandPolicyError):
-            failure.__context__ = context.original
-        raise
-    raise original
-
-
-def _preaccept_loss_after_cleanup(error: Optional[BaseException], cleanup: _IsolateCleanup) -> Optional[IsolateLostError]:
-    return cleanup.loss if cleanup.can_retry(error) else None
-
-
-def _guard_setup_loss(loss: IsolateLostError) -> None:
-    commands = _CallbackCommands.current()
-    if commands is not None and commands.unconfirmed:
-        unavailable = IsolateUnavailableError(_UNCONFIRMED_SETUP_COMMAND)
-        unavailable.results = loss.results
-        raise unavailable from loss
-
-
-def _refresh_initial_lease(api: API, isolate_id: str, failure: IsolateLeaseExpiredError, attempt: '_SetupAttempt', *, require_confirmation: bool) -> Reply:
-    unresolved = _LeaseStateUnconfirmedError('The API could not confirm expiry of the current allocation lease.')
-    unresolved.__cause__ = failure
-    try:
-        state = api.inspect_isolate_loss(isolate_id)
-        attempt.was_ready |= state.status == 'ready'
-        if state.expires_at is not None and not state.lease_live:
-            require_confirmation |= state.expires_at != failure._lease_expires_at
-            state = api.verify_expiry(isolate_id, state.expires_at)
-            attempt.was_ready |= state.status == 'ready'
-    except _LeaseStateUnconfirmedError as error:
-        attempt.was_ready |= error.observed_ready
-        raise
-    except (InvalidTokenError, PermissionDeniedError):
-        raise
-    except (APIError, ProtocolError) as error:
-        raise (unresolved if require_confirmation else failure) from error
-    if state.loss is not None:
-        raise state.loss from failure
-    if state.has_failed:
-        if attempt.was_ready:
-            raise IsolateLostError('The API reports that the active isolate failed.') from failure
-        raise IsolateUnavailableError('The remote isolate could not be provisioned.') from failure
-    if state.lease_live or state.renewed:
-        return state.reply
-    if state.expiry is not None and state.expiry.confirmed_by_rejection:
-        raise IsolateLeaseExpiredError('The API reports that the isolate lease expired.') from failure
-    raise unresolved
-
-
-def _cleanup_initial_lease(api: API, isolate_id: str, failure: MutacompError, earlier_clock: Optional[ServerClock], *, was_ready: bool) -> Optional[MutacompError]:
-    try:
-        reply, observation = api.delete_isolate(isolate_id, inspect=True)
-        sent_at: Optional[float] = reply.first_possible_send_at
-    except APIError as error:
-        if not _request_unavailable(error):
-            raise
-        sent_at = error._possibly_sent_at
-        observation = None
-    if observation is None:
-        observation = api.inspect_isolate_loss(isolate_id)
-    loss = observation.loss_before_delete(sent_at, earlier_clock, was_ready=was_ready)
-    if loss is not None:
-        return loss
-    if isinstance(failure, IsolateLeaseExpiredError):
-        return observation.resolve_inferred_expiry(failure._lease_expires_at, was_ready=was_ready)
-    return None
-
-
-class _MutacompScope(ContextIsolateManager):
-    _allocation_uncertainty: _CommandUncertainty
-
-    def __enter__(self) -> MutacompIsolate:
-        with _CallbackCommands() as commands:
-            try:
-                isolate = cast(MutacompIsolate, super().__enter__())
-            except InfrastructureError as error:
-                if commands.unconfirmed:
-                    raise IsolateUnavailableError(_UNCONFIRMED_SETUP_COMMAND) from error
-                raise
-            self._allocation_uncertainty = commands.uncertainty
-            isolate._scope_reports = _ScopeReports()
-            return isolate
-
-    def __exit__(self, exc_type: Optional[Type[BaseException]], exc_value: Optional[BaseException], traceback: Optional[TracebackType]) -> None:
-        if self.isolate is None:
-            return super().__exit__(exc_type, exc_value, traceback)
-        isolate = cast(MutacompIsolate, self.isolate)
-        if not isolate._owns_process():
-            isolate.kill()
-            return None
-        work = isolate._callback_work
-        scope = isolate._scope_reports
-        selected = None
-        try:
-            selected = _find_scope_failure(exc_value, traceback, scope)
-        finally:
-            work.closing_failure = selected
-            try:
-                super().__exit__(exc_type, exc_value, traceback)
-            finally:
-                isolate._scope_reports = None
-                work.closing_failure = None
-        report = selected[1] if selected is not None else None
-        loss = _preaccept_loss_after_cleanup(exc_value, isolate._lease.cleanup)
-        failure = loss or exc_value
-        if isinstance(failure, InfrastructureError) and self._allocation_uncertainty.has_unconfirmed():
-            unavailable = IsolateUnavailableError(_UNCONFIRMED_SETUP_COMMAND)
-            if report is not None:
-                unavailable.results = report.results
-            elif isinstance(failure, MutacompError) and isolate._lease.owns_error(failure):
-                unavailable.results = failure.results
-            raise unavailable from failure
-        if isinstance(failure, InfrastructureError) and scope is not None and scope.blocks_retry():
-            raise isolate._unconfirmed_command_error(
-                failure, report.results if report is not None else (),
-                message='Retrying the attempt could run a command twice.',
-            ) from failure
-        if loss is not None:
-            raise loss from exc_value
+_Result = TypeVar('_Result')
+_Timeouts = Tuple[Optional[int], Optional[int]]
 
 
 @dataclass
-class _SetupAttempt:
-    lease: Optional[_Lease] = None
-    was_ready: bool = False
+class _Allocation:
+    timeouts: _Timeouts
+    allocated: bool = False
+
+    def budgets(self, settings: Settings) -> Tuple[int, int]:
+        provisioning, transfer = self.timeouts
+        return provisioning or settings.provisioning_timeout, transfer or settings.transfer_timeout
+
+
+def _validate_timeouts(overrides: _Timeouts) -> None:
+    if any(value is not None and not _timeout(value) for value in overrides):
+        raise ValueError('Allocation timeouts must be integers between 1 and 86400 seconds.')
+
+
+class _AllocationUnavailableError(ServerUnavailableError, InfrastructureError):
+    """Throng pools retain only the last allocation or execution failure."""
+
+
+class _PreflightProtocolError(ProtocolError, InfrastructureError):
+    """Keep malformed preflight replies retryable even in a replacement pool worker."""
+
+
+def _can_replay(failure: Optional[BaseException], attempt: _Attempt) -> bool:
+    # A fresh key could duplicate an uncertain reservation. A loss from a
+    # callback belongs to another operation, so replaying this one cannot fix it.
+    if not isinstance(failure, InfrastructureError):
+        return False
+    if isinstance(failure, APIError) and failure.idempotency_key is not None:
+        return False
+    if isinstance(failure, IsolateLostError) and failure._callback_origin is not None:
+        return False
+    # A queued observer may report the same channel loss while the
+    # original caller is waiting for the token worker to finish.
+    observed = attempt.loss.error
+    return observed is None or (
+        observed._already_lost
+        and isinstance(failure, IsolateLostError)
+        and failure._loss_owner is not None
+        and observed._loss_owner is failure._loss_owner
+    )
+
+
+class _MutacompScope(ContextIsolateManager):
+    manager: 'MutacompManager'
+    _timeouts: _Timeouts = (None, None)
+    _finished = False
+
+    def __call__(self, token: AbstractToken = DefaultToken(), state: Optional[bytes] = None, *, provisioning_timeout: Optional[int] = None, transfer_timeout: Optional[int] = None) -> '_MutacompScope':  # noqa: B008
+        super().__call__(token, state)
+        self._timeouts = (provisioning_timeout, transfer_timeout)
+        return self
+
+    def __enter__(self) -> MutacompIsolate:
+        token = self.token if self.token is not None else DefaultToken()
+        state = self.state if self.state is not None else self.manager._read_for_transfer(token, self._timeouts)
+        # Keep throng's get(state, token) call for managers that measure allocations.
+        options = {name: value for name, value in zip(('provisioning_timeout', 'transfer_timeout'), self._timeouts) if value is not None}
+        self.isolate = self.manager.get(state, token=token, **options)
+        self.isolate._scoped = True
+        return self.isolate
+
+    def __exit__(self, exc_type: Optional[Type[BaseException]], exc_value: Optional[BaseException], traceback: Optional[TracebackType]) -> None:
+        # A temporary API outage on cleanup must not hide an already received
+        # result or an execution failure. The lease will expire independently.
+        # Disposal clears detached receipts. Keep only the one needed if
+        # DELETE fails while this exception is leaving the scope.
+        cleanup = failed = None
+        managed = False
+        try:
+            try:
+                isolate = cast(Optional[MutacompIsolate], self.isolate)
+                if isolate is not None:
+                    managed = isolate._attempt is not None
+                    if isolate._attempt is not None and not _can_replay(exc_value, isolate._attempt):
+                        # Only an operation that can be retried needs the initial tar.
+                        # A late cleanup failure must not replay completed work.
+                        self._finished = True
+                        self.state = None
+                    isolate._attempt = None
+                    if exc_value is not None:
+                        failed = isolate._failure_report(exc_value)
+            finally:
+                # An interruption in the lookup must survive cleanup, even if
+                # DELETE fails. Decide how to handle its error after the finally.
+                try:
+                    super().__exit__(exc_type, exc_value, traceback)
+                except APIError as failure:
+                    cleanup = failure
+            if cleanup is None:
+                return
+            if isinstance(cleanup, ServerUnavailableError):
+                # A suppressed DELETE error can retain the whole output via its traceback.
+                cleanup.results = ()
+                return
+            # DELETE cannot resolve a missing reply on another isolate.
+            # A past loss reused as an exit policy describes a known result.
+            if isinstance(exc_value, IsolateLostError) and (exc_value._loss_owner or exc_value._callback_origin):
+                if failed is None or not failed.exit_policy:
+                    return
+            if failed is not None:
+                # A worker reports only its own call. The manager's DELETE also
+                # owns setup and earlier commands. A manual scope uses just the failed call.
+                cleanup.results = _merge_results(cleanup.results, failed.results) if managed else failed.results
+            raise cleanup
+        finally:
+            # The traceback points back here, including the scope and receipts.
+            del cleanup
 
 
 class MutacompManager(AbstractManager):
@@ -217,190 +185,337 @@ class MutacompManager(AbstractManager):
         super().__init__(path, exclude, prepare, packages)
         self.settings = settings if settings is not None else Settings()
         self._credentials = Credentials(self.settings)
-        self._setup_attempt: ContextVar[Optional[_SetupAttempt]] = ContextVar('mutacomp_setup_attempt', default=None)
+        self._packing_limit: ContextVar[int] = ContextVar('packing_limit', default=sys.maxsize)
+        self._allocation: ContextVar[_Allocation] = ContextVar('allocation')
 
     def init(self) -> None:
         self._credentials.init()
 
     def read(self) -> bytes:
-        return read_state(self.path, self.exclude, self.settings.max_artifact_bytes)
+        # Explicit reads stay local, including callers preparing state offline.
+        limit = min(self.settings.max_artifact_bytes or sys.maxsize, self._packing_limit.get())
+        return read_state(self.path, self.exclude, limit)
+
+    def _read_for_transfer(self, token: AbstractToken, timeouts: _Timeouts) -> bytes:
+        _validate_timeouts(timeouts)
+        # Cap the tar before copying potentially sparse files. Allocation
+        # rechecks the policy because a large snapshot can take a long time.
+        check_allocation(token)
+        # Interactive setup must not be repeated by an allocation retry.
+        credential = self._credential()
+        try:
+            with closing(API(self.settings, credential)) as api:
+                limit = self._artifact_limit(api)
+        except ServerUnavailableError as error:
+            raise _AllocationUnavailableError(str(error), error.status_code, error.idempotency_key) from error
+        except ProtocolError as error:
+            raise _PreflightProtocolError(str(error)) from error
+        check_allocation(token)
+        context = self._packing_limit.set(limit)
+        try:
+            return self.read()
+        finally:
+            self._packing_limit.reset(context)
+
+    def pool(self, *, size: int, reuse: bool, state: Optional[bytes] = None, infrastructure_retries: int = 3, exit_fast_if_exception: Union[bool, Type[BaseException]] = True, indicate_fast_exit: Union[bool, Type[BaseException]] = True, original_exit_exception_wins: bool = True) -> IsolatePool:  # noqa: PLR0913
+        # Throng otherwise calls read() before creating workers. Leave invalid
+        # options to throng's validation without reading files or requesting a token.
+        if state is None and size > 0 and infrastructure_retries > 0:
+            state = self._read_for_transfer(DefaultToken(), (None, None))
+        return super().pool(
+            size=size, reuse=reuse, state=state, infrastructure_retries=infrastructure_retries,
+            exit_fast_if_exception=exit_fast_if_exception, indicate_fast_exit=indicate_fast_exit,
+            original_exit_exception_wins=original_exit_exception_wins,
+        )
 
     def get_python(self) -> str:
         return self.settings.python
 
     @property
-    def scope(self) -> ContextIsolateManager:
+    def scope(self) -> _MutacompScope:
         return _MutacompScope(self)
 
-    def run(self, command: str, token: AbstractToken = DefaultToken(), exception: _ExceptionPolicy = False, infrastructure_retries: int = 3, state: Optional[bytes] = None) -> RunResultProtocol:  # noqa: B008
-        run = super().run
-        return _with_command_exception_policy(exception, lambda policy: run(command, token=token, exception=policy, infrastructure_retries=infrastructure_retries, state=state))
+    def _execute(self, operation: Callable[[MutacompIsolate], _Result], token: AbstractToken, retries: int, state: Optional[bytes], timeouts: _Timeouts) -> _Result:
+        scope = self.scope(token, state, provisioning_timeout=timeouts[0], transfer_timeout=timeouts[1])
+        try:
+            return managed_call(lambda: self._attempts(operation, token, retries, scope, timeouts))
+        finally:
+            # A retained exception may keep the entire retry stack alive.
+            scope.state = None
 
-    def chain(self, *commands: str, token: AbstractToken = DefaultToken(), exception: _ExceptionPolicy = False, infrastructure_retries: int = 3, state: Optional[bytes] = None) -> List[RunResultProtocol]:  # noqa: B008
-        chain = super().chain
-        return _with_command_exception_policy(exception, lambda policy: chain(*commands, token=token, exception=policy, infrastructure_retries=infrastructure_retries, state=state))
+    def _attempts(self, operation: Callable[[MutacompIsolate], _Result], token: AbstractToken, retries: int, scope: _MutacompScope, timeouts: _Timeouts) -> _Result:
+        if not isinstance(retries, int) or retries < 0:
+            raise ValueError(f'infrastructure_retries must be a non-negative integer, got {retries!r}.')
+        # Insertion order gives the first unresolved loss. None means setup.
+        pending: Dict[Optional[int], IsolateLostError] = {}
+        result: Optional[_Result] = None
+        first: Optional[Exception] = None
+        try:
+            while True:
+                attempt = _Attempt(pending)
+                try:
+                    # Reuse the exact initial snapshot on every retry.
+                    if scope.state is None:
+                        scope.state = self._read_for_transfer(token, timeouts)
+                    with scope as isolate:
+                        if not retries:
+                            # Restore is complete and there is no further attempt.
+                            scope.state = None
+                        pending.pop(None, None)
+                        isolate._attempt = attempt
+                        try:
+                            isolate._series.managed = isolate._cleanup_results
+                            isolate._series.step = 0
+                            result = operation(isolate)
+                        finally:
+                            isolate._series.step = None
+                            isolate._series.managed = None
+                except Exception as failure:
+                    if retries and not scope._finished and _can_replay(failure, attempt):
+                        if isinstance(failure, IsolateLostError):
+                            attempt.remember_loss(failure, token)
+                        try:
+                            retry = token_allows(token)
+                        except Exception as callback_error:
+                            if isinstance(callback_error, IsolateLostError) and not pending:
+                                raise
+                            raise next(iter(pending.values()), failure) from callback_error
+                        if retry:
+                            retries -= 1
+                            continue
+                    first = next(iter(pending.values()), failure)
+                    if first is not failure:
+                        raise first from failure
+                    raise
+                finally:
+                    # Break the callback error's cycle through this attempt,
+                    # even if a user interrupt takes priority over the error.
+                    attempt.loss.error = None
+                # A cancelled token may return normally before reaching the lost step.
+                if pending:
+                    raise next(iter(pending.values()))
+                return result
+        finally:
+            # Do not keep the error alive through its own traceback.
+            pending.clear()
+            del result, first
 
-    def get(self, state: bytes, token: AbstractToken = DefaultToken()) -> MutacompIsolate:  # noqa: B008
-        attempt = _SetupAttempt()
-        context = self._setup_attempt.set(attempt)
+    def run(self, command: str, token: AbstractToken = DefaultToken(), exception: ExceptionPolicy = False, infrastructure_retries: int = 3, state: Optional[bytes] = None, *, provisioning_timeout: Optional[int] = None, transfer_timeout: Optional[int] = None) -> RunResultProtocol:  # noqa: B008, PLR0913
+        def invoke(policy: ExceptionPolicy) -> RunResultProtocol:
+            return self._execute(
+                lambda isolate: isolate.run(command, token=token, exception=policy),
+                token, infrastructure_retries, state, (provisioning_timeout, transfer_timeout),
+            )
+
+        try:
+            return with_command_policy(exception, invoke)
+        finally:
+            del exception
+
+    def chain(self, *commands: str, token: AbstractToken = DefaultToken(), exception: ExceptionPolicy = False, infrastructure_retries: int = 3, state: Optional[bytes] = None, provisioning_timeout: Optional[int] = None, transfer_timeout: Optional[int] = None) -> List[RunResultProtocol]:  # noqa: B008, PLR0913
+        def invoke(policy: ExceptionPolicy) -> List[RunResultProtocol]:
+            return self._execute(
+                lambda isolate: isolate.chain(*commands, token=token, exception=policy),
+                token, infrastructure_retries, state, (provisioning_timeout, transfer_timeout),
+            )
+
+        try:
+            return with_command_policy(exception, invoke)
+        finally:
+            del exception
+
+    def get(self, state: bytes, token: AbstractToken = DefaultToken(), *, provisioning_timeout: Optional[int] = None, transfer_timeout: Optional[int] = None) -> MutacompIsolate:  # noqa: B008
+        overrides = (provisioning_timeout, transfer_timeout)
+        _validate_timeouts(overrides)
+        # Throng calls _get without keyword overrides. Scope them to this one get,
+        # including a nested allocation from a token callback on the same thread.
+        allocation = _Allocation(overrides)
+        context = self._allocation.set(allocation)
         try:
             isolate = cast(MutacompIsolate, super().get(state, token=token))
-        except (InterruptedInstallationError, PreparationCommandFailedError) as error:
-            cause = error.__cause__
-            lease = attempt.lease
-            if lease is None:
-                raise
-            if isinstance(cause, IsolateLostError) and lease.owns_error(cause):
-                # Throng wraps errors from setup after cleaning up the isolate.
-                _guard_setup_loss(cause)
-                raise cause from None
-            loss = _preaccept_loss_after_cleanup(cause, lease.cleanup)
-            if loss is not None:
-                _guard_setup_loss(loss)
-                raise loss from cause
-            raise
-        finally:
-            attempt.lease = None  # Copied contexts can outlive allocation.
-            self._setup_attempt.reset(context)
-        try:
-            isolate._finish_setup()
-        except BaseException as failure:
             try:
+                isolate._check_alive()
+                isolate._prepared.append(tuple(isolate._cleanup_results))
+                isolate._setting_up = False
+                return isolate
+            except BaseException:
                 isolate.kill()
-            except Exception:  # noqa: BLE001 - preserve the setup failure after best-effort cleanup.
-                pass
-            lease = isolate._lease
-            loss = _preaccept_loss_after_cleanup(failure, lease.cleanup)
-            if loss is not None:
-                _guard_setup_loss(loss)
-                raise loss from failure
-            if isinstance(failure, IsolateLostError) and lease.owns_error(failure):
-                _guard_setup_loss(failure)
-            raise
-        return isolate
-
-    def _get(self, state: bytes, token: AbstractToken = DefaultToken()) -> MutacompIsolate:  # noqa: B008, PLR0915
-        if not token:
-            raise OperationCancelledError('Isolate allocation was canceled.')
-        if not isinstance(state, bytes) or len(state) > self.settings.max_artifact_bytes:
-            raise StateError('State must be bytes within the configured artifact limit.')
+                raise
+        except (InterruptedInstallationError, PreparationCommandFailedError) as error:
+            # Only throng wraps setup errors after _get has returned. An
+            # earlier token callback can raise its own unrelated wrapper.
+            if not allocation.allocated:
+                raise
+            if isinstance(error.__cause__, IsolateLostError):
+                record_callback_loss(error.__cause__)
+            if not isinstance(error.__cause__, InfrastructureError):
+                raise
+            failure = error.__cause__
+        finally:
+            self._allocation.reset(context)
+        # Raising the cause inside the handler would link it back to the wrapper.
         try:
-            credential = self._credentials.get()
+            raise failure from failure.__cause__
+        finally:
+            del failure
+
+    def _credential(self) -> str:
+        try:
+            return self._credentials.get()
         except MissingTokenError:
             if not self.settings.ask_for_token:
                 raise
             self.init()
-            credential = self._credentials.get()
-        api = API(self.settings, credential)
-        isolate_id: Optional[str] = None
-        artifact_id: Optional[str] = None
-        lease: Optional[_Lease] = None
-        attempt = self._setup_attempt.get() or _SetupAttempt()
+            return self._credentials.get()
+
+    def _get(self, state: bytes, token: AbstractToken = DefaultToken()) -> MutacompIsolate:  # noqa: B008
+        check_allocation(token)
+        settings = self.settings
+        cap = settings.max_artifact_bytes
+        if not isinstance(state, bytes) or (cap is not None and len(state) > cap):
+            raise StateError('State must be bytes within the configured artifact limit.')
+        api = API(settings, self._credential())
+        channel = isolate_id = lease = None
         try:
-            api.check()
-            if not token:
-                raise OperationCancelledError('Isolate allocation was canceled.')
-            artifact = api.request('POST', 'artifacts', content=state, attempts=1).mapping()
-            artifact_id = identifier(artifact.get('id'))
-            if artifact.get('sha256') != hashlib.sha256(state).hexdigest():
-                raise ProtocolError('Uploaded state checksum does not match.')
-            if not token:
-                raise OperationCancelledError('Isolate allocation was canceled.')
-            settings = self.settings
-            reply = api.request('POST', 'isolates', key=uuid4().hex, payload={
-                'state_artifact_id': artifact_id, 'image': settings.image,
-                'os': 'linux', 'architecture': 'arm64', 'runtime': 'powercell-ubuntu-arm64-v1',
+            limit = self._preflight(api, token, len(state))
+            allocation = self._allocation.get(_Allocation((None, None)))
+            # Cancelled or rejected allocations never need the QUIC stack.
+            from mutacomp.channel import Channel  # noqa: PLC0415
+
+            channel = Channel(api)
+            digest = hashlib.sha256(state).hexdigest()
+            check_allocation(token)
+            budget, timeout = allocation.budgets(settings)
+            deadline = time.perf_counter() + budget
+            key = uuid4().hex
+            reply = self._reserve(api, key, deadline, {
+                'transfer': {
+                    'size': len(state), 'sha256': digest, 'client_candidates': channel.candidates,
+                    'transfer_timeout': timeout, 'provisioning_timeout': budget,
+                },
+                'image': settings.image, 'os': 'linux', 'architecture': 'arm64', 'runtime': 'powercell-ubuntu-arm64-v1',
                 'cpu_millis': round(settings.cpu * 1000), 'memory_bytes': int(settings.ram * 1024 ** 3),
                 'disk_bytes': int(settings.disk * 1024 ** 3), 'retry_allowed': False,
             })
-            payload = reply.mapping()
-            isolate_id = identifier(payload.get('id'))
-            deadline = time.perf_counter() + settings.operation_timeout
-            checked_expirations: Set[Optional[datetime]] = set()
-            while True:
-                if not token:
-                    raise OperationCancelledError('Isolate allocation was canceled.')
-                if identifier(payload.get('id')) != isolate_id:
-                    raise ProtocolError('Provisioning returned a different isolate.')
-                observation = isolate_observation(reply, payload)
-                if lease is not None:
-                    observation = lease.observe_state(observation)
-                    lease.check(refresh_loss=True)
-                if observation.loss is not None:
-                    raise observation.loss
-                status = observation.status
-                attempt.was_ready |= status == 'ready'
-                if status not in ('ready', 'provisioning'):
-                    raise IsolateUnavailableError('The remote isolate could not be provisioned.')
-                if observation.reply is not reply:
-                    reply = observation.reply
-                    payload = reply.mapping()
-                computer_id = identifier(payload.get('computer_id')) if status == 'ready' else None
-                if lease is None:
-                    try:
-                        worker = _Lease(api, isolate_id, reply, payload)
-                    except IsolateLeaseExpiredError as error:
-                        if observation.expires_at in checked_expirations or (checked_expirations and time.perf_counter() >= deadline):
-                            raise _LeaseStateUnconfirmedError('The refreshed allocation no longer has a usable lease.') from error
-                        reply = _refresh_initial_lease(api, isolate_id, error, attempt, require_confirmation=bool(checked_expirations))
-                        checked_expirations.add(observation.expires_at)
-                        payload = reply.mapping()
-                        continue
-                    worker.start()
-                    lease = worker
-                    lease.check(refresh_loss=True)
-                if computer_id is None:
-                    ready = lease.ready_reply
-                    if ready is not None:
-                        lease.check(refresh_loss=True)
-                        computer_id = identifier(ready.mapping().get('computer_id'))
-                if computer_id is not None:
-                    if not token:
-                        raise OperationCancelledError('Isolate allocation was canceled.')
-                    attempt.lease = lease
-                    return MutacompIsolate(api, isolate_id, computer_id, lease)
-                remaining = deadline - time.perf_counter()
-                if remaining <= 0:
-                    raise OperationTimeoutError('Timed out waiting for a remote isolate.')
-                time.sleep(min(float(settings.poll_interval), remaining))
-                reply = lease.poll_provisioning()
-                payload = reply.mapping()
-        except BaseException as failure:
-            resolution = None
             try:
-                if lease is not None and isinstance(failure, IsolateLeaseExpiredError) and lease.owns_error(failure):
-                    resolution = lease.finish_expiry_check(failure)
-                elif lease is not None:
-                    diagnosis: Optional[MutacompError]
-                    if isinstance(failure, _LeaseStateUnconfirmedError):
-                        lease.fail(failure)
-                        diagnosis = failure
-                    else:
-                        diagnosis = lease.lifecycle_diagnosis(failure)
-                    try:
-                        lease.delete()
-                    except APIError as cleanup_error:
-                        if not _request_unavailable(cleanup_error):
-                            raise
-                    if diagnosis is not None:
-                        resolution = lease.reconcile_loss(diagnosis, for_cleanup=True)
-                elif isolate_id is not None:
-                    if isinstance(failure, _LeaseStateUnconfirmedError) or (isinstance(failure, IsolateLeaseExpiredError) and failure._evidence in PROVISIONAL_EXPIRY):
-                        resolution = _cleanup_initial_lease(api, isolate_id, failure, reply.server_clock(), was_ready=attempt.was_ready)
-                    else:
-                        api.request('DELETE', 'isolates/' + isolate_id, body='skip')
-                elif artifact_id is not None:
-                    api.request('DELETE', 'artifacts/' + artifact_id, body='skip')
-            except (InvalidTokenError, PermissionDeniedError) as denial:
-                if isinstance(failure, IsolateLeaseExpiredError) and failure._evidence in INFERRED_EXPIRY:
-                    resolution = denial
-            except Exception:  # noqa: BLE001
-                pass
-            finally:
-                api.close()
-            if resolution is not None and resolution is not failure:
-                raise resolution from failure
+                isolate_id = identifier(reply.mapping().get('id'))
+                lease = Lease(api, isolate_id, reply)
+            except ProtocolError as error:
+                raise UnconfirmedResponseError(str(error), reply.status_code, key) from error
+            stream = Transfer(channel, lease, limit, timeout, settings.poll_interval, cap)
+            try:
+                computer_id = self._provision(api, stream, state, digest, token, deadline)
+            except (InvalidTokenError, PermissionDeniedError, IsolateLostError):
+                raise
+            except ProtocolError as error:
+                raise ChannelProtocolError(str(error)) from error
+            except APIError as error:
+                # The exchange can expire before the scheduler updates the isolate row.
+                raise IsolateLostError('Could not confirm the allocated isolate.') from error
+            allocation.allocated = True
+            return MutacompIsolate(api, computer_id, stream)
+        except BaseException as failure:
+            with closing(api):
+                try:
+                    if lease is not None:
+                        lease.stop()
+                    if isolate_id is not None:
+                        with suppress(APIError):
+                            api.request('DELETE', 'isolates/' + isolate_id, body='skip')
+                finally:
+                    if channel is not None:
+                        channel.close()
+            if isinstance(failure, ServerUnavailableError):
+                raise _AllocationUnavailableError(str(failure), failure.status_code, failure.idempotency_key) from failure
             raise
+
+    @staticmethod
+    def _artifact_limit(api: API) -> int:
+        limit = api.request('GET', 'artifacts/limit').value()
+        if type(limit) is not int or limit <= 0:
+            raise ProtocolError('The API returned an invalid artifact limit.')
+        return limit
+
+    def _preflight(self, api: API, token: AbstractToken, size: int) -> int:
+        try:
+            api.check()
+            check_allocation(token)
+            limit = self._artifact_limit(api)
+        except IsolateLostError:
+            # A callback can lose its own channel during check_allocation.
+            raise
+        except ProtocolError as error:
+            raise _PreflightProtocolError(str(error)) from error
+        if size > limit:
+            raise StateError(f'Initial state exceeds the server limit of {limit} bytes.')
+        check_allocation(token)
+        return limit
+
+    @staticmethod
+    def _reserve(api: API, key: str, deadline: float, payload: Dict[str, object]) -> Reply:
+        try:
+            return api.request('POST', 'isolates', key=key, payload=payload, deadline=deadline)
+        except APIError as error:
+            # The owner policy may have changed since the preflight.
+            if error.status_code == 413:
+                raise StateError('Initial state exceeds the current server limit.') from error
+            raise
+
+    @staticmethod
+    def _provision(api: API, stream: Transfer, state: bytes, digest: str, token: AbstractToken, deadline: float) -> str:  # noqa: PLR0913
+        lease = stream.lease
+        path = 'isolates/' + lease.isolate_id
+
+        def check() -> None:
+            check_allocation(token)
+            lease.check()
+
+        while True:
+            check()
+            remaining(deadline)
+            try:
+                offer = api.request('GET', path + '/offer', deadline=deadline).mapping()
+            except APIError as error:
+                if error.status_code in (404, 409, 410):
+                    lease.validate(api.request('GET', path, deadline=deadline).mapping())
+                raise
+            if offer:
+                # The policy may have changed since preflight. Use the same
+                # per-isolate snapshot as the agent and the HTTP relay.
+                limit = offer.get('limit')
+                if type(limit) is not int or limit <= 0 or limit < len(state):
+                    raise ProtocolError('Invalid assigned artifact limit.')
+                stream.limit = limit
+                break
+            time.sleep(min(api.settings.poll_interval, remaining(deadline)))
+        check()
+        stream.channel.check_wait = check
+        stream.channel.connect(lease.isolate_id, offer, remaining(deadline))
+        # Upload has a separate time budget. Waiting for capacity, negotiating
+        # the channel and restoring state share the provisioning budget.
+        upload_started = time.perf_counter()
+        remaining(deadline)
+        try:
+            stream.upload(state, digest, token)
+        except IsolateLostError as failure:
+            if failure._callback_origin:
+                raise  # The upload cannot resolve a lost callback command.
+            # A failed create closes the relay even if the peer's final
+            # diagnostic is still queued. Use only a confirmed failure.
+            with suppress(APIError, ProtocolError):
+                lease.validate(api.request('GET', path, attempts=1).mapping())
+            raise
+        stream.channel.check_wait = None
+        deadline += time.perf_counter() - upload_started
+        while True:
+            check()
+            remaining(deadline)
+            payload = api.request('GET', path, deadline=deadline).mapping()
+            if lease.validate(payload) == 'ready':
+                remaining(deadline)
+                check_allocation(token)
+                return identifier(payload.get('computer_id'))
+            time.sleep(min(api.settings.poll_interval, remaining(deadline)))
 
     def status(self) -> Status:
         connected, ready = False, False

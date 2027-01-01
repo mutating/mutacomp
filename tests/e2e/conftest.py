@@ -1,5 +1,6 @@
-"""An independent real TCP mock implementing the Mutating Compute API wire contract."""
+"""A local HTTP API and subprocess agent with both negotiated data transports."""
 
+import asyncio
 import hashlib
 import json
 import os
@@ -10,6 +11,7 @@ import subprocess
 import tarfile
 import threading
 import time
+from collections import deque
 from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -22,17 +24,24 @@ from uuid import uuid4
 
 import pytest
 
+from tests.quic_peer import serve_peer
+
 
 @pytest.fixture
-def mock_api(tmp_path):
+def mock_api(tmp_path, monkeypatch):
     """Restore isolated source trees and run actual subprocesses behind a mock API."""
+    # Exercise the relay when UDP is unavailable. quic_agent enables it again.
+    monkeypatch.setenv('MC_STUN_PORT', '70000')
     state = SimpleNamespace(
-        requests=[], artifacts={}, isolates={}, commands={}, keys={}, benchmarks=[], benchmark_history=[],
-        computer_id=str(uuid4()), drop_command_response=False, renewals=0, benchmark_status=200,
+        requests=[], isolates={}, commands={}, keys={}, benchmarks=[], benchmark_history=[],
+        operations=[], acknowledgments=[], frame_sizes=[], limit=2 ** 30,
+        candidates=[], certificate='', ack_received=threading.Event(),
+        computer_id=str(uuid4()), drop_command_response=False, lose_first_result=False, renewals=0, benchmark_status=200,
         provisioning_renewals_required=0, lose_isolate_before_command=False,
         stall_response=None, response_started=threading.Event(), release_response=threading.Event(),
     )
     lock = threading.RLock()
+    state.lock = lock
     files = ExitStack()
 
     class Handler(BaseHTTPRequestHandler):
@@ -42,7 +51,7 @@ def mock_api(tmp_path):
             """Keep tokens, source contents and commands out of the test runner output."""
 
         def respond(self, code, payload=None, content=None):
-            data = json.dumps(payload).encode() if content is None else content
+            data = b'' if code == 204 else json.dumps(payload).encode() if content is None else content
             if state.stall_response is not None:
                 self.close_connection = True
             if state.stall_response == 'headers':
@@ -50,8 +59,10 @@ def mock_api(tmp_path):
                 assert state.release_response.wait(5)
             self.send_response(code)
             self.send_header('Content-Length', str(len(data)))
+            if self.command == 'POST' and self.path.endswith(('/isolates', '/renew')):
+                self.send_header('X-Isolate-Server-Time', datetime.now(timezone.utc).isoformat())
             if content is not None:
-                self.send_header('X-Content-SHA256', hashlib.sha256(content).hexdigest())
+                self.send_header('Content-Type', 'application/octet-stream')
             try:
                 self.end_headers()
                 if state.stall_response == 'body':
@@ -60,6 +71,13 @@ def mock_api(tmp_path):
                 self.wfile.write(data)
             except ConnectionError:
                 pass  # The timeout tests deliberately disconnect before releasing the response.
+
+        def handle(self):
+            try:
+                super().handle()
+            except ConnectionResetError:
+                # A client may discard a pending request while closing the relay.
+                self.close_connection = True
 
         def do_GET(self):
             self.handle_request()
@@ -70,7 +88,7 @@ def mock_api(tmp_path):
         def do_DELETE(self):
             self.handle_request()
 
-        def handle_request(self):  # noqa: PLR0911, PLR0915 - independent wire-level mock router.
+        def handle_request(self):  # noqa: PLR0911 - independent wire-level mock router.
             size = int(self.headers.get('Content-Length', '0'))
             body = self.rfile.read(size)
             parsed = urlsplit(self.path)
@@ -85,44 +103,45 @@ def mock_api(tmp_path):
                     return self.respond(401, {'detail': 'Invalid or expired token'})
                 if path == '/v1/auth/check':
                     return self.respond(200, {'valid': True, 'scopes': ['read', 'execute']})
-                if path == '/v1/artifacts':
-                    identifier = str(uuid4())
-                    state.artifacts[identifier] = body
-                    return self.respond(201, {'id': identifier, 'sha256': hashlib.sha256(body).hexdigest()})
-                if path.endswith('/content'):
-                    return self.respond(200, content=state.artifacts[path.split('/')[-2]])
+                if path == '/v1/artifacts/limit':
+                    return self.respond(200, state.limit)
                 if path == '/v1/isolates':
                     key = self.headers['Idempotency-Key']
                     if key not in state.keys:
                         payload = json.loads(body)
+                        assert 'state_artifact_id' not in payload
+                        transfer = payload['transfer']
+                        assert 0 <= transfer['size'] <= state.limit
                         identifier = str(uuid4())
                         root = tmp_path / 'remote' / identifier
                         root.mkdir(parents=True)
-                        with tarfile.open(fileobj=BytesIO(state.artifacts[payload['state_artifact_id']])) as archive:
-                            for member in archive:
-                                target = root / member.name
-                                assert not member.name.startswith('/')
-                                assert '..' not in Path(member.name).parts
-                                if member.isdir():
-                                    target.mkdir(parents=True, exist_ok=True)
-                                elif member.isfile():
-                                    target.parent.mkdir(parents=True, exist_ok=True)
-                                    target.write_bytes(archive.extractfile(member).read())
                         state.isolates[identifier] = {
                             'root': root, 'id': identifier, 'computer_id': state.computer_id,
-                            'status': 'provisioning' if state.provisioning_renewals_required else 'ready', 'renewals': 0,
+                            'status': 'provisioning', 'renewals': 0, 'transfer': transfer, 'limit': state.limit,
+                            'ticket': uuid4().hex + uuid4().hex, 'transport': None,
+                            'inbox': [], 'outbox': [], 'pending': deque(), 'active': None,
+                            'archive': bytearray(), 'received': False,
                             'expires_at': (datetime.now(timezone.utc) + timedelta(seconds=60)).isoformat(),
                         }
                         state.keys[key] = identifier
                     return self.respond(202, self.isolate(state.keys[key]))
                 if path.startswith('/v1/isolates/'):
                     identifier = path.split('/')[3]
+                    row = state.isolates[identifier]
+                    if path.endswith('/offer'):
+                        return self.respond(200, {'ticket': row['ticket'], 'candidates': state.candidates, 'certificate': state.certificate, 'limit': row['limit']})
+                    if path.endswith('/transport'):
+                        row['transport'] = json.loads(body)['transport']
+                        return self.respond(200, {'transport': row['transport']})
+                    if path.endswith('/relay'):
+                        assert row['transport'] == 'http'
+                        seq = int(parse_qs(parsed.query)['seq'][0])
+                        return self.relay(row, seq, body)
                     if path.endswith('/renew'):
                         state.renewals += 1
-                        row = state.isolates[identifier]
                         row['renewals'] += 1
                         row['expires_at'] = (datetime.now(timezone.utc) + timedelta(seconds=60)).isoformat()
-                        if row['renewals'] >= state.provisioning_renewals_required:
+                        if row['received'] and row['renewals'] >= state.provisioning_renewals_required:
                             row['status'] = 'ready'
                         return self.respond(200, self.isolate(identifier))
                     if self.command == 'DELETE':
@@ -130,59 +149,11 @@ def mock_api(tmp_path):
                             if command['isolate_id'] == identifier and command['process'].poll() is None:
                                 command['process'].kill()
                                 command['process'].wait(timeout=5)
-                        shutil.rmtree(state.isolates[identifier]['root'])
-                        state.isolates[identifier]['status'] = 'destroyed'
+                        shutil.rmtree(row['root'])
+                        row['status'] = 'destroyed'
                         return self.respond(202, self.isolate(identifier))
-                    if path.endswith('/commands'):
-                        key = self.headers['Idempotency-Key']
-                        if key not in state.keys:
-                            if state.lose_isolate_before_command:
-                                state.lose_isolate_before_command = False
-                                state.isolates[identifier].update(status='failed', error='agent_lease_expired')
-                                return self.respond(409, {'detail': 'Isolate is not ready'})
-                            payload = json.loads(body)
-                            command_id = str(uuid4())
-                            stdout, stderr = files.enter_context(TemporaryFile()), files.enter_context(TemporaryFile())  # noqa: SIM115 - ExitStack owns both files.
-                            process = subprocess.Popen(
-                                payload['command'] if payload['shell'] else shlex.split(payload['command']),
-                                shell=payload['shell'], cwd=state.isolates[identifier]['root'] / payload['cwd'],
-                                env={**os.environ, **payload['env']}, stdout=stdout, stderr=stderr,
-                            )
-                            state.commands[command_id] = {'process': process, 'stdout': stdout, 'stderr': stderr, 'isolate_id': identifier,
-                                                          'status': 'running', 'deadline': time.monotonic() + payload['timeout_seconds']}
-                            state.keys[key] = command_id
-                            if state.drop_command_response:
-                                state.drop_command_response = False
-                                self.connection.shutdown(socket.SHUT_RDWR)
-                                self.connection.close()
-                                self.close_connection = True
-                                return None
-                        return self.respond(202, {'id': state.keys[key], 'queued_deadline': (datetime.now(timezone.utc) + timedelta(seconds=60)).isoformat()})
-                    if path.endswith('/snapshots'):
-                        buffer = BytesIO()
-                        root = state.isolates[identifier]['root']
-                        with tarfile.open(fileobj=buffer, mode='w') as archive:
-                            for item in sorted(root.rglob('*')):
-                                archive.add(item, arcname=item.relative_to(root).as_posix(), recursive=False)
-                        artifact = str(uuid4())
-                        operation = str(uuid4())
-                        state.artifacts[artifact] = buffer.getvalue()
-                        state.keys[operation] = artifact
-                        return self.respond(202, {'id': operation})
-                    return self.respond(200, self.isolate(identifier))
-                if path.startswith('/v1/operations/'):
-                    operation = path.split('/')[-1]
-                    return self.respond(200, {'id': operation, 'status': 'completed', 'artifact_id': state.keys[operation]})
-                if path == '/v1/commands/cancel':
-                    for identifier in json.loads(body)['ids']:
-                        command = state.commands[identifier]
-                        if command['process'].poll() is None:
-                            command['process'].terminate()
-                            command['process'].wait(timeout=5)
-                            command['status'] = 'cancelled'
-                    return self.respond(202, [])
-                if path == '/v1/commands/results':
-                    return self.respond(200, [self.result(identifier) for identifier in json.loads(body)['ids']])
+                    if path == '/v1/isolates/' + identifier and self.command == 'GET':
+                        return self.respond(200, self.isolate(identifier))
                 if path.endswith('/benchmark-results'):
                     # Fixtures keep the latest suite separate from older measurements.
                     rows = state.benchmarks
@@ -198,7 +169,112 @@ def mock_api(tmp_path):
                 'expires_at': row['expires_at'],
             }
 
-        def result(self, identifier):
+        def relay(self, row, seq, body):
+            if self.command == 'POST':
+                assert self.headers['Content-Type'] == 'application/octet-stream'
+                if seq == len(row['inbox']):
+                    row['inbox'].append(body)
+                    if state.agent.receive(row, body):
+                        # The agent already started this command. A retried relay
+                        # POST with the same sequence must not start it again.
+                        self.connection.shutdown(socket.SHUT_RDWR)
+                        self.connection.close()
+                        self.close_connection = True
+                        return None
+                else:
+                    assert row['inbox'][seq] == body
+                return self.respond(200, {})
+            assert self.command == 'GET'
+            if seq == len(row['outbox']):
+                if row['active'] and not row['pending']:
+                    state.agent.poll_process(row)
+                if not row['pending']:
+                    return self.respond(204)
+                row['outbox'].append(row['pending'].popleft())
+            return self.respond(200, content=row['outbox'][seq])
+
+    class Agent:
+        def receive(self, row, frame):
+            if frame[:1] == b'B':
+                assert 0 < len(frame) - 1 <= 524288
+                state.frame_sizes.append(len(frame) - 1)
+                row['archive'].extend(frame[1:])
+                if len(row['archive']) == row['transfer']['size']:
+                    self.restore(row)
+                return False
+            assert frame[:1] == b'J'
+            message = json.loads(frame[1:])
+            op = message['op']
+            state.operations.append((row['id'], message))
+            if op == 'hello':
+                assert message == {'op': 'hello', 'isolate_id': row['id'], 'ticket': row['ticket']}
+                row['pending'].append(control(op='hello'))
+            elif op == 'state':
+                assert message['size'] == row['transfer']['size']
+                assert message['sha256'] == row['transfer']['sha256']
+            elif op == 'snapshot':
+                buffer = BytesIO()
+                root = row['root']
+                with tarfile.open(fileobj=buffer, mode='w') as archive:
+                    for item in sorted(root.rglob('*')):
+                        archive.add(item, arcname=item.relative_to(root).as_posix(), recursive=False)
+                snapshot = buffer.getvalue()
+                row['pending'].append(control(op='snapshot', id=message['id'], **descriptor(snapshot)))
+                row['pending'].extend(chunks(snapshot))
+            elif op == 'run':
+                assert row['status'] == 'ready'
+                assert message['id'] not in state.commands
+                assert row['active'] is None
+                if state.lose_isolate_before_command:
+                    state.lose_isolate_before_command = False
+                    row.update(status='failed', error='agent_lease_expired')
+                    row['pending'].append(control(op='error', error='Agent lease expired', kind='infrastructure'))
+                    return False
+                stdout, stderr = files.enter_context(TemporaryFile()), files.enter_context(TemporaryFile())  # noqa: SIM115 - ExitStack owns both files.
+                process = subprocess.Popen(
+                    message['command'] if message['shell'] else shlex.split(message['command']),
+                    shell=message['shell'], cwd=row['root'] / message['cwd'],
+                    env={**os.environ, **message['env']}, stdout=stdout, stderr=stderr,
+                )
+                row['active'] = message['id']
+                state.commands[message['id']] = {
+                    'process': process, 'stdout': stdout, 'stderr': stderr, 'isolate_id': row['id'],
+                    'status': 'running', 'deadline': time.monotonic() + message['timeout_seconds'],
+                }
+                if state.drop_command_response:
+                    state.drop_command_response = False
+                    return True
+            elif op == 'cancel':
+                command = state.commands[message['id']]
+                if command['process'].poll() is None:
+                    command['process'].terminate()
+                    command['process'].wait(timeout=5)
+                    command['status'] = 'cancelled'
+            else:
+                assert op == 'ack'
+                state.acknowledgments.append(message['id'])
+                state.ack_received.set()
+            return False
+
+        def restore(self, row):
+            assert hashlib.sha256(row['archive']).hexdigest() == row['transfer']['sha256']
+            with tarfile.open(fileobj=BytesIO(row['archive'])) as archive:
+                for member in archive:
+                    target = row['root'] / member.name
+                    assert not member.name.startswith('/')
+                    assert '..' not in Path(member.name).parts
+                    if member.isdir():
+                        target.mkdir(parents=True, exist_ok=True)
+                    elif member.isfile():
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        target.write_bytes(archive.extractfile(member).read())
+            row['received'] = True
+            row['pending'].append(control(op='received'))
+            if row['renewals'] >= state.provisioning_renewals_required:
+                row['status'] = 'ready'
+
+        def poll_process(self, row):
+            identifier = row['active']
             command = state.commands[identifier]
             code = command['process'].poll()
             if code is None and time.monotonic() >= command['deadline']:
@@ -206,26 +282,38 @@ def mock_api(tmp_path):
                 code = command['process'].wait(timeout=5)
                 command['status'] = 'timed_out'
             if code is None:
-                return {'id': identifier, 'status': 'running', 'result': None}
+                return
+            row['active'] = None
             values = {}
+            streams = []
             for name in ('stdout', 'stderr'):
                 command[name].seek(0)
                 data = command[name].read()
-                artifact = None
-                if len(data) > 4096 or b'\xff' in data:
-                    artifact = str(uuid4())
-                    state.artifacts[artifact] = data
-                values[name] = data[:32].decode('utf-8', 'replace') if artifact else data.decode('utf-8')
-                values[name + '_artifact_id'] = artifact
+                streams.append(data)
+                try:
+                    binary = b'\x00' in data or len(data.decode()) > 1_048_576
+                except UnicodeDecodeError:
+                    binary = True
+                values[name] = {**descriptor(data), 'binary': binary}
             status = command['status'] if command['status'] in ('cancelled', 'timed_out') else 'completed'
-            return {'id': identifier, 'status': status, 'result': {
-                'command_id': identifier, 'success': status == 'completed' and code == 0,
-                'returncode': code, 'error': None, **values,
-            }}
+            row['pending'].append(control(op='result', id=identifier, status=status, returncode=code, error=None, **values))
+            for data in streams:
+                row['pending'].extend(chunks(data))
 
+    def control(**message):
+        return b'J' + json.dumps(message).encode()
+
+    def descriptor(data):
+        return {'size': len(data), 'sha256': hashlib.sha256(data).hexdigest()}
+
+    def chunks(data):
+        for index in range(0, len(data), 524288):
+            yield b'B' + data[index:index + 524288]
+
+    state.agent = Agent()
     server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
     server.daemon_threads = True
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
     thread.start()
     state.url = 'http://127.0.0.1:' + str(server.server_port) + '/v1'
     try:
@@ -251,3 +339,59 @@ def cli_environment(mock_api, tmp_path):
         'MUTACOMP_POLL_INTERVAL': '0.01', 'MUTACOMP_RETRY_BACKOFF': '0.0',
         'HOME': str(tmp_path), 'USERPROFILE': str(tmp_path),
     }
+
+
+async def _next_frame(reader):
+    length = int.from_bytes(await reader.readexactly(4), 'big')
+    assert 1 < length <= 2_228_224 + 1
+    return await reader.readexactly(length)
+
+
+async def _exchange(reader, writer, mock_api, failures):
+    incoming = None
+    try:
+        frame = await _next_frame(reader)
+        hello = json.loads(frame[1:])
+        assert hello['op'] == 'hello'
+        row = mock_api.isolates[hello['isolate_id']]
+        assert hello['ticket'] == row['ticket']
+        while True:
+            with mock_api.lock:
+                if frame is not None:
+                    mock_api.agent.receive(row, frame)
+                    frame = None
+                    incoming = asyncio.create_task(_next_frame(reader))
+                if row['active']:
+                    mock_api.agent.poll_process(row)
+                    if mock_api.lose_first_result and row['active'] is None:
+                        # The side effect is durable, but the result never reaches the client.
+                        mock_api.lose_first_result = False
+                        writer.close()
+                        return
+                while row['pending']:
+                    response = row['pending'].popleft()
+                    writer.write(len(response).to_bytes(4, 'big') + response)
+            await writer.drain()
+            done, _ = await asyncio.wait([incoming], timeout=0.01 if row['active'] else None)
+            if done:
+                frame = incoming.result()
+    except (EOFError, OSError):
+        pass
+    except Exception as error:  # noqa: BLE001 - surface errors from the server thread at teardown.
+        failures.append(error)
+        writer.close()
+    finally:
+        if incoming is not None:
+            incoming.cancel()
+            await asyncio.gather(incoming, return_exceptions=True)
+
+
+@pytest.fixture
+def quic_agent(mock_api, monkeypatch):
+    """Serve the same agent over loopback UDP, independently of the HTTP relay."""
+    monkeypatch.setenv('MC_STUN_PORT', '3478')
+    failures = []
+    with serve_peer(lambda reader, writer: _exchange(reader, writer, mock_api, failures)) as offer:
+        mock_api.candidates, mock_api.certificate = offer
+        yield mock_api
+    assert not failures

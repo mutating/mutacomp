@@ -91,6 +91,8 @@ class Settings(Storage):
     cpu: Number = Field(1.0, validation=_cpu)
     ram: Number = Field(0.5, validation=_space)
     disk: Number = Field(1.0, validation=_space)
+    transfer_timeout: int = Field(600, validation=_timeout)
+    provisioning_timeout: int = Field(600, validation=_timeout)
     command_timeout: int = Field(3600, validation=_timeout)
     shell: bool = False
     cwd: str = Field('.', validation=_cwd)
@@ -102,7 +104,7 @@ class Settings(Storage):
     renew_interval: Number = Field(60.0, validation=_positive)
     retry_attempts: int = Field(3, validation=_attempts)
     retry_backoff: Number = Field(0.1, validation=_backoff)
-    max_artifact_bytes: int = Field(100 * 1024 ** 2, validation=_size)
+    max_artifact_bytes: Optional[int] = Field(None, validation=lambda value: value is None or _size(value))
     max_response_bytes: int = Field(16 * 1024 ** 2, validation=_size)
 
     def __init__(self, **values: object) -> None:
@@ -113,6 +115,9 @@ class Settings(Storage):
             'cpu', 'ram', 'disk', 'request_timeout', 'poll_interval',
             'operation_timeout', 'cancellation_timeout', 'renew_interval', 'retry_backoff',
         ) if name not in values}
+        # Optional[int] is another union unsupported by skelet's environment decoder.
+        if 'max_artifact_bytes' not in values:
+            numeric['max_artifact_bytes'] = EnvSource[int](prefix='MUTACOMP_').type_awared_get('max_artifact_bytes', int)
         overrides = MemorySource({name: value for name, value in numeric.items() if value is not None})
         super().__init__(_sources=[MemorySource(values), overrides, *for_tool('mutacomp')], **values)
 

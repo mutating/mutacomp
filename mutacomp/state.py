@@ -6,7 +6,7 @@ import tarfile
 import unicodedata
 from io import BytesIO
 from pathlib import Path
-from typing import List, NoReturn, Optional, Set, Tuple, cast
+from typing import List, NoReturn, Optional, cast
 
 from pathspec import GitIgnoreSpec
 
@@ -91,7 +91,14 @@ def _matches(spec: GitIgnoreSpec, relative: str, is_directory: bool, ignore_case
 def read_state(path: Path, exclude: Optional[List[str]], limit: int) -> bytes:
     buffer = BytesIO()
 
+    # A file needs a header and the archive ends with two zero blocks.
+    # The writer rounds the final size up to a whole record.
+    max_payload_end = limit - limit % tarfile.RECORDSIZE - 3 * tarfile.BLOCKSIZE
+
     def portable(info: tarfile.TarInfo) -> tarfile.TarInfo:
+        # tarfile has already identified hard links, but has not read the file.
+        if info.isreg() and buffer.tell() + info.size > max_payload_end:
+            raise StateError('Initial state exceeds the configured artifact limit.')
         if info.issym():
             item = root / info.name
             target = item.resolve(strict=True)
@@ -107,7 +114,6 @@ def read_state(path: Path, exclude: Optional[List[str]], limit: int) -> bytes:
         root = path.resolve()
         ignore_case = _case_insensitive(root)
         spec = _exclusion_spec(exclude, ignore_case)
-        archived_inodes: Set[Tuple[int, int]] = set()
         with tarfile.open(fileobj=buffer, mode='w') as archive:
             for directory, dirs, files in os.walk(root, followlinks=False, onerror=_walk_error):
                 for name in sorted(dirs + files):
@@ -126,19 +132,15 @@ def read_state(path: Path, exclude: Optional[List[str]], limit: int) -> bytes:
                     elif not excluded:
                         if not is_directory and not regular and not stat.S_ISLNK(kind):
                             raise StateError('State contains an unsupported special file.')
-                        linked = regular and info.st_nlink > 1 and (info.st_dev, info.st_ino) in archived_inodes
-                        if regular and not linked and item.stat().st_size + buffer.tell() > limit:
-                            raise StateError('Initial state exceeds the configured artifact limit.')
                         archive.add(item, arcname=relative, recursive=False, filter=portable)
-                        if regular and info.st_ino:
-                            archived_inodes.add((info.st_dev, info.st_ino))
                         if buffer.tell() > limit:
                             raise StateError('Initial state exceeds the configured artifact limit.')
                     elif name in dirs:
                         dirs.remove(name)
+        if buffer.tell() > limit:
+            raise StateError('Initial state exceeds the configured artifact limit.')
+        return buffer.getvalue()
     except (OSError, RuntimeError, ValueError, tarfile.TarError):
         raise StateError('Could not read the initial state safely.') from None
-    state = buffer.getvalue()
-    if len(state) > limit:
-        raise StateError('Initial state exceeds the configured artifact limit.')
-    return state
+    finally:
+        buffer.close()
